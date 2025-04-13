@@ -86,3 +86,91 @@ type and nullability are inferred from the annotation, and details such as strin
 `mapped_column`. This is descriptors at work (ch. 22): every `Mapped` attribute is a descriptor that
 performs instrumented get and set on the instance and builds SQL expressions on the class.
 
+### The `select()` query: one construct everywhere
+
+```python
+from sqlalchemy import create_engine, select
+from sqlalchemy.orm import Session
+
+engine = create_engine("postgresql+psycopg://app:secret@localhost/docs", echo=False)
+Base.metadata.create_all(engine)  # dev only; use Alembic in prod
+
+with Session(engine) as session:
+    session.add(Author(name="Ada", documents=[Document(title="On Engines", body="...")]))
+    session.commit()                      # flush + COMMIT
+
+    # ORM query: select() returns objects via scalars()
+    stmt = select(Document).where(Document.title.like("On%")).order_by(Document.created_at)
+    docs = session.scalars(stmt).all()    # -> list[Document]
+
+    one = session.scalars(
+        select(Document).where(Document.id == 1)
+    ).one_or_none()                       # -> Document | None  (≈ getReference, nullable)
+```
+
+`select(Document)` yields whole entities, and `.scalars()` unwraps the single-column row.
+`select(Document.title, Document.body)` yields rows, so use `.execute()` and index the tuples.
+Filtering uses `.where(col == val)`, `.where(col.in_([...]))`, and `col.like(...)`, joined with
+`and_()` or `or_()` or chained `.where()` calls (implicit AND, like adding JPQL predicates).
+
+### Unit of work and transactions
+
+```python
+# Block-scoped transaction — commits on clean exit, rolls back on exception (≈ @Transactional)
+with Session(engine) as session, session.begin():
+    doc = session.get(Document, 1)        # identity-map lookup, by PK
+    doc.title = "Renamed"                 # dirty tracking — no explicit UPDATE needed
+    session.add(Document(title="New", body="x", author_id=1))
+# leaving the block flushes pending changes and COMMITs (or rolls back)
+```
+
+`session.get(Model, pk)` is the identity-map fast path, with no SQL if the object is already loaded,
+and is Hibernate's `em.find`. Dirty tracking means that mutating a loaded object is enough; the flush
+translates it to an UPDATE.
+
+### Eager loading: defeating N+1 explicitly
+
+```python
+from sqlalchemy.orm import selectinload
+
+# WITHOUT this: iterating docs and touching d.author fires one SELECT per doc (N+1)
+stmt = select(Author).options(selectinload(Author.documents))
+authors = session.scalars(stmt).all()     # 2 queries total: authors, then all their docs
+for a in authors:
+    print(a.name, len(a.documents))       # already loaded — no extra SQL
+```
+
+`selectinload`, a second `WHERE id IN (...)` query, is the safe default, while `joinedload` uses a
+JOIN. This is the same N+1 you fight in Hibernate with `JOIN FETCH` or `@EntityGraph`.
+
+### Async: separate engine, separate driver
+
+```python
+from sqlalchemy.ext.asyncio import (
+    AsyncSession, async_sessionmaker, create_async_engine,
+)
+
+# Note the driver in the URL: asyncpg, not psycopg
+engine = create_async_engine("postgresql+asyncpg://app:secret@localhost/docs")
+Session = async_sessionmaker(engine, expire_on_commit=False)
+
+async def fetch_recent() -> list[Document]:
+    async with Session() as session:
+        stmt = (
+            select(Document)
+            .options(selectinload(Document.author))   # MUST eager-load — no lazy in async
+            .order_by(Document.created_at.desc())
+            .limit(20)
+        )
+        result = await session.scalars(stmt)          # await the I/O
+        return result.all()
+```
+
+`expire_on_commit=False` keeps attributes readable after commit; otherwise the next access triggers a
+lazy refresh, which raises in async. Everything that hits the database is awaited:
+`await session.scalars(...)`, `await session.execute(...)`, and `await session.commit()`. See ch. 21
+for why mixing sync I/O into this loop blocks every other request.
+
+### Core: when you want the SQL, not the objects
+
+```python
