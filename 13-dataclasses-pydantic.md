@@ -1,0 +1,70 @@
+# 13. Data Classes, Named Tuples and Pydantic
+
+## The idea
+
+Python gives you a spectrum of data class builders, not one `record`. At one end are `namedtuple` and `@dataclass`, which are low-cost, validation-free containers for trusted internal data. At the other end is Pydantic v2, a runtime parse-and-validate engine for the boundary, where untrusted data (API bodies, LLM JSON, config files) crosses into your domain. The senior skill is not deciding which one is best; it is knowing where the boundary is and reaching for the right tool on each side of it.
+
+A Java engineer's instinct is to pick one modeling primitive and use it everywhere. In Python that misfires twice: you reach for the heavy validating type where a plain dataclass would do, paying a runtime tax on data you control, or, worse, you trust a bare dataclass with data from outside your process and skip validation. One rule organizes this whole chapter: use `@dataclass` for structure you own, and Pydantic for data you do not.
+
+This is the implementation companion to [LLM patterns ch.03, Structured Generation](../../llm-architecture-patterns-home/patterns/03-structured-generation.md). That chapter argues why the model's output must be validated at the boundary; this is the Pydantic model that is that boundary.
+
+---
+
+## From Java
+
+| Java / Spring | Python | Notes |
+|---|---|---|
+| `record Point(int x, int y)` | `class Point(NamedTuple)` or `@dataclass(frozen=True)` | immutable value object; both auto-generate `__init__`/`__eq__`/`__repr__` |
+| Lombok `@Data` / `@Value` | `@dataclass` | boilerplate killer; `@Value` ≈ `frozen=True` |
+| `record` with compact constructor | `@dataclass` + `__post_init__` | derived fields & cheap invariants after init |
+| Bean Validation `@NotNull @Min(0) @Email` | Pydantic `Field(...)` constraints + validators | declarative constraints, but **enforced at runtime on every parse** |
+| Jackson `objectMapper.readValue(json, T.class)` | `Model.model_validate_json(json)` | deserialize **and** validate in one step |
+| `@Valid @RequestBody Dto dto` (Spring MVC) | FastAPI param typed as a Pydantic model (ch.24) | validation wired into the request lifecycle |
+| `@ConfigurationProperties` | `pydantic_settings.BaseSettings` | typed config from env/`.env`/secrets |
+| `objectMapper.writeValueAsString(obj)` | `model.model_dump_json()` | serialize back out |
+
+The way to summarize it: Pydantic is Jackson, Bean Validation, and Java records fused into one class. In Spring those are three separate layers (a record, `@Valid` annotations, and a Jackson `ObjectMapper`); a Pydantic model is all three at once. It declares the shape, owns the constraints, and handles (de)serialization.
+
+### Where it breaks
+
+- **Type hints on a `@dataclass` are not enforced.** `@dataclass class P: x: int` accepts `P("nope")` silently. Annotations are read to discover field names, but they are never checked. A Java developer reads `x: int` as `final int x` with a guarantee; there is none. Pydantic is what turns the hint into a runtime check.
+- **No `final` or `record` immutability by default.** `@dataclass` is mutable unless you pass `frozen=True`. The closest thing to a Java `record` is `@dataclass(frozen=True, slots=True)` or a `NamedTuple`.
+- **The mutable-default trap has no Java equivalent.** `def f(items=[])` and a field `tags: list = []` share one list across all instances. Java's `new ArrayList<>()` runs per construction; Python's default expression runs once, at class-definition time. Every Java developer hits this once.
+
+---
+
+## Core mechanics
+
+### 1. Named tuples: immutable records, tuple under the hood
+
+`typing.NamedTuple` is the modern, annotated form. Instances are tuples: immutable, hashable, unpackable, comparable, and cheap.
+
+```python
+from typing import NamedTuple
+
+class Coordinate(NamedTuple):
+    lat: float
+    lon: float
+    label: str = ""          # defaults allowed (trailing only, like Java varargs ordering)
+
+    def __str__(self) -> str:
+        return f"{self.lat:.4f}, {self.lon:.4f}"
+
+paris = Coordinate(48.8566, 2.3522, "Paris")
+print(paris)                 # 48.8566, 2.3522
+print(paris.lat)             # 48.8566   — by name
+print(paris[0])              # 48.8566   — by position (it's a tuple)
+lat, lon, _ = paris          # unpacks like a tuple
+print(paris._asdict())       # {'lat': 48.8566, 'lon': 2.3522, 'label': 'Paris'}
+print(paris._replace(label="Paris, FR"))   # new instance; original untouched
+print(Coordinate._fields)    # ('lat', 'lon', 'label')
+
+# Immutable: this raises AttributeError
+# paris.lat = 0.0
+```
+
+The classic `collections.namedtuple('Coordinate', 'lat lon')` factory still exists for quick throwaways, but the `typing.NamedTuple` class body gives you annotations, methods, and docstrings. Use it for a frozen value object with tuple semantics (dict keys, set members, sortable rows).
+
+### 2. `@dataclass`: the workhorse for internal structure
+
+```python
