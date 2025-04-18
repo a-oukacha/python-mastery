@@ -70,3 +70,75 @@ def cpu_work(n: int) -> int:
     return total
 
 N = 80_000
+
+# --- sequential baseline ---
+t0 = time.perf_counter()
+cpu_work(N); cpu_work(N); cpu_work(N); cpu_work(N)
+seq = time.perf_counter() - t0
+
+# --- 4 threads (the Java reflex) ---
+t0 = time.perf_counter()
+threads = [Thread(target=cpu_work, args=(N,)) for _ in range(4)]
+for t in threads: t.start()
+for t in threads: t.join()
+par = time.perf_counter() - t0
+
+print(f"sequential : {seq:.2f}s")
+print(f"4 threads  : {par:.2f}s   speedup x{seq/par:.2f}")
+# sequential : 2.10s
+# 4 threads  : 2.16s   speedup x0.97   <-- SLOWER. four threads, one core's worth of work.
+```
+
+On a Java `ExecutorService` with four workers and four cores, you would see roughly 4x. In CPython
+you see roughly 1x, often slightly under 1 because of GIL hand-off overhead. This is not a bug; it
+is the GIL.
+
+### 2. The fix for CPU: processes (separate interpreters, separate GILs)
+
+```python
+from concurrent.futures import ProcessPoolExecutor
+import time
+
+if __name__ == "__main__":            # REQUIRED on spawn (Windows/macOS) — see gotchas
+    N = 80_000
+    t0 = time.perf_counter()
+    with ProcessPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(cpu_work, [N] * 4))
+    par = time.perf_counter() - t0
+    print(f"4 processes: {par:.2f}s   speedup x~3.8   <-- REAL parallelism")
+```
+
+Each worker is a separate OS process with its own interpreter and own GIL, so all four run on
+four cores. This is the Python answer to `ForkJoinPool`. The cost is that there is no shared heap:
+arguments and return values are pickled and shipped over a pipe (IPC). For coarse-grained tasks
+that is negligible; for chatty fine-grained tasks the serialization can consume the speedup.
+
+### 3. Where threads DO shine: I/O-bound work
+
+```python
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+def fake_api_call(url: str) -> int:
+    time.sleep(0.5)        # stands in for network latency — RELEASES the GIL
+    return len(url)
+
+urls = [f"https://api.example.com/item/{i}" for i in range(20)]
+
+# sequential: 20 * 0.5s = 10s
+t0 = time.perf_counter()
+with ThreadPoolExecutor(max_workers=20) as pool:
+    list(pool.map(fake_api_call, urls))
+print(f"20 threads, I/O-bound: {time.perf_counter() - t0:.2f}s")
+# 20 threads, I/O-bound: 0.51s   <-- ~20x. The waiting overlaps.
+```
+
+Here threads help substantially: while each thread blocks on the GIL-releasing `sleep` or socket,
+the others run. The same `ThreadPoolExecutor` that was ineffective for CPU work delivers a 20x
+improvement for I/O.
+
+### 4. The GIL is not thread-safety, and the race is real
+
+```python
+from threading import Thread, Lock
+
