@@ -68,3 +68,73 @@ The classic `collections.namedtuple('Coordinate', 'lat lon')` factory still exis
 ### 2. `@dataclass`: the workhorse for internal structure
 
 ```python
+from dataclasses import dataclass, field
+
+@dataclass(slots=True, order=True)
+class Document:
+    doc_id: str
+    text: str
+    score: float = 0.0
+    tags: list[str] = field(default_factory=list)   # ← the fix for the mutable-default trap
+
+d1 = Document("d-1", "hello world", score=0.9)
+d2 = Document("d-2", "goodbye", score=0.4)
+print(d1)                       # Document(doc_id='d-1', text='hello world', score=0.9, tags=[])
+print(d1 == Document("d-1", "hello world", score=0.9))   # True — value equality, free
+print(sorted([d1, d2]))         # order=True generates __lt__ etc. (compares field-by-field)
+d1.tags.append("kb")            # mutable by default — no error
+```
+
+**The mutable-default trap, made concrete.** This is the most common dataclass bug:
+
+```python
+@dataclass
+class Bad:
+    tags: list[str] = []                          # 🚩 raises ValueError at definition (dataclass guards this)
+
+# but the trap survives silently in plain functions:
+def add(item, bucket=[]):                          # default list created ONCE
+    bucket.append(item); return bucket
+print(add("a"), add("b"))                          # ['a'] ['a', 'b']  ← shared state!
+
+@dataclass
+class Good:
+    tags: list[str] = field(default_factory=list)  # ✅ runs once PER instance (see ch.07)
+```
+
+`field()` is your per-field control surface. It resembles Bean Validation or Jackson annotations, but it governs behavior rather than validation:
+
+| `field(...)` option | Meaning | Java analog |
+|---|---|---|
+| `default=` / `default_factory=` | scalar default / fresh-per-instance default | `= 0` / `new ArrayList<>()` |
+| `init=False` | not a constructor arg (set in `__post_init__`) | derived field |
+| `repr=False` | hide from `__repr__` (secrets) | `@ToString.Exclude` |
+| `compare=False` | exclude from `__eq__`/ordering | none |
+| `kw_only=True` | force keyword-only in `__init__` | builder-style |
+
+`__post_init__` runs after the generated `__init__`, for derived fields and cheap invariants, not heavy validation, which is Pydantic's job:
+
+```python
+@dataclass
+class TokenBudget:
+    prompt_tokens: int
+    completion_tokens: int
+    total: int = field(init=False)          # computed, not passed in
+
+    def __post_init__(self) -> None:
+        if self.prompt_tokens < 0:
+            raise ValueError("prompt_tokens must be ≥ 0")
+        self.total = self.prompt_tokens + self.completion_tokens
+
+print(TokenBudget(100, 40))     # TokenBudget(prompt_tokens=100, completion_tokens=40, total=140)
+```
+
+Decorator flags worth memorizing:
+
+- `frozen=True` makes the instance immutable; assigning a field raises `FrozenInstanceError`. It also makes the instance hashable.
+- `slots=True` stores fields in `__slots__` with no per-instance `__dict__`, which means less memory, faster attribute access, and no accidental stray attributes (closer to a Java field set). Available in Python 3.10+ via the flag.
+- `order=True` generates `__lt__`/`__le__`/`__gt__`/`__ge__`, field-by-field, like a Java `Comparable`.
+- `kw_only=True` makes all fields keyword-only.
+
+```python
+@dataclass(frozen=True, slots=True)
