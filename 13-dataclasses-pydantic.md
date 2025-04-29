@@ -138,3 +138,72 @@ Decorator flags worth memorizing:
 
 ```python
 @dataclass(frozen=True, slots=True)
+class ModelId:
+    provider: str
+    name: str
+
+mid = ModelId("anthropic", "claude-opus-4-8")
+# mid.name = "x"                # FrozenInstanceError
+config = {mid: 1.0}             # hashable because frozen — usable as a dict key
+```
+
+### 3. Pydantic v2: validation at the boundary
+
+`@dataclass` describes; Pydantic enforces. Subclass `BaseModel` and the type hints become runtime constraints. This is verified against Pydantic v2, whose API differs heavily from v1: `model_validate`, `field_validator`, and `ConfigDict` are all v2 spellings.
+
+```python
+from datetime import datetime
+from typing import Self
+from pydantic import (
+    BaseModel, Field, ConfigDict, ValidationError,
+    field_validator, model_validator, computed_field,
+)
+
+class ExtractedInvoice(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)   # reject unknown keys; immutable result
+
+    invoice_number: str = Field(min_length=1)
+    total: float = Field(gt=0)                                 # > 0
+    currency: str = Field(pattern=r"^[A-Z]{3}$")              # constrained string
+    line_item_total: float = Field(gt=0)
+    issued_at: datetime                                        # parses ISO-8601 strings → datetime
+
+    @field_validator("currency")
+    @classmethod
+    def known_currency(cls, v: str) -> str:                    # per-field semantic check
+        if v not in {"EUR", "USD", "GBP"}:
+            raise ValueError(f"unsupported currency {v!r}")
+        return v
+
+    @model_validator(mode="after")                            # cross-field invariant
+    def totals_match(self) -> Self:
+        if abs(self.total - self.line_item_total) > 0.01:
+            raise ValueError("total must equal sum of line items")
+        return self
+
+    @computed_field                                           # serialized but not an input
+    @property
+    def is_large(self) -> bool:
+        return self.total >= 10_000
+```
+
+The three operations you actually call:
+
+```python
+raw = '{"invoice_number":"INV-7","total":120.5,"currency":"EUR",' \
+      '"line_item_total":120.5,"issued_at":"2026-06-14T10:00:00Z"}'
+
+inv = ExtractedInvoice.model_validate_json(raw)   # parse JSON str → validated object (Jackson + @Valid)
+print(inv.issued_at.year)                         # 2026  — string was coerced to datetime
+print(inv.is_large)                               # False
+print(inv.model_dump())                           # → dict (incl. computed_field)
+print(inv.model_dump_json())                      # → JSON str
+
+# From an already-parsed dict (e.g. a tool_use payload):
+inv2 = ExtractedInvoice.model_validate({"invoice_number": "INV-8", "total": 9, "currency": "EUR",
+                                        "line_item_total": 9, "issued_at": "2026-01-01T00:00:00Z"})
+```
+
+When validation fails, you get a structured, multi-error report rather than a stack trace:
+
+```python
