@@ -174,3 +174,90 @@ for why mixing sync I/O into this loop blocks every other request.
 ### Core: when you want the SQL, not the objects
 
 ```python
+from sqlalchemy import insert
+
+# No session/identity-map overhead — raw rows, bulk-friendly. Closer to JPA's native queries.
+with engine.connect() as conn:
+    conn.execute(insert(Document.__table__), [
+        {"title": "a", "body": "...", "author_id": 1},
+        {"title": "b", "body": "...", "author_id": 1},
+    ])
+    rows = conn.execute(
+        select(Document.__table__.c.title).where(Document.__table__.c.author_id == 1)
+    ).all()
+    conn.commit()
+```
+
+---
+
+## In practice
+
+Consider a document microservice: an async repository for `Document`, wired into FastAPI through a
+`yield` dependency that owns the session lifecycle (ch. 25), plus a Mongo variant for the unstructured
+payloads that do not fit a fixed schema.
+
+### Async session as a FastAPI yield-dependency
+
+```python
+# db.py — one engine per process, one session per request
+from collections.abc import AsyncIterator
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+engine = create_async_engine("postgresql+asyncpg://app:secret@localhost/docs", pool_size=10)
+SessionFactory = async_sessionmaker(engine, expire_on_commit=False)
+
+async def get_session() -> AsyncIterator[AsyncSession]:
+    async with SessionFactory() as session:      # opened per request
+        yield session                            # handed to the endpoint / repo
+        # context manager closes (and returns to pool) when the request ends
+```
+
+### The repository: a thin, typed seam over the Session (ch. 14)
+
+```python
+# repository.py
+from typing import Protocol
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+
+class DocumentRepository(Protocol):              # the port (ch. 14): persistence-agnostic contract
+    async def get(self, doc_id: int) -> Document | None: ...
+    async def list_by_author(self, author_id: int) -> list[Document]: ...
+    async def add(self, doc: Document) -> Document: ...
+
+
+class SqlDocumentRepository:                      # the adapter — SQLAlchemy-specific
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def get(self, doc_id: int) -> Document | None:
+        return await self._session.get(Document, doc_id)
+
+    async def list_by_author(self, author_id: int) -> list[Document]:
+        stmt = (
+            select(Document)
+            .where(Document.author_id == author_id)
+            .options(selectinload(Document.author))
+        )
+        return list(await self._session.scalars(stmt))
+
+    async def add(self, doc: Document) -> Document:
+        self._session.add(doc)
+        await self._session.flush()               # assigns PK without ending the transaction
+        return doc
+```
+
+The repository does not commit. The request boundary owns the transaction, with one commit per request
+after the endpoint succeeds. This is Spring's open-session-in-view done deliberately and explicitly
+rather than by framework magic.
+
+### Wiring it into the endpoint
+
+```python
+# api.py
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel
+
+router = APIRouter()
