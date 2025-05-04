@@ -75,3 +75,80 @@ Callers cannot tell that `subtotal` is computed. If you later cache or store it,
 ```python
 class FrozenJSON:
     """Read-only façade that turns nested dict/list JSON into attribute access."""
+    def __init__(self, mapping: dict):
+        self.__data = dict(mapping)
+
+    def __getattr__(self, name: str):          # only fires on a MISS
+        try:
+            return getattr(self.__data, name)  # delegate dict methods (keys, items...)
+        except AttributeError:
+            value = self.__data[name]
+            return FrozenJSON.build(value)     # wrap nested structures on the fly
+
+    @classmethod
+    def build(cls, obj):
+        if isinstance(obj, dict):
+            return cls(obj)
+        if isinstance(obj, list):
+            return [cls.build(item) for item in obj]
+        return obj
+
+cfg = FrozenJSON({"db": {"host": "pg", "port": 5432}, "tags": ["a", "b"]})
+print(cfg.db.host)        # 'pg' — db is wrapped lazily on access
+print(cfg.tags[1])        # 'b'
+```
+
+Note the difference between `__getattr__` and `__getattribute__`. `__getattribute__` runs on every access, which makes infinite recursion easy, so it is rarely overridden. `__getattr__` runs only after a miss. Prefer `__getattr__`.
+
+When you implement `__getattr__`, you usually need `__setattr__` as well, or you get inconsistent objects where reads are dynamic and writes leak through:
+
+```python
+class Config:
+    def __init__(self, data):
+        self.__dict__["_data"] = data           # bypass our own __setattr__ in __init__
+
+    def __getattr__(self, name):                # read miss → look in _data
+        try:
+            return self._data[name]
+        except KeyError:
+            raise AttributeError(name)
+
+    def __setattr__(self, name, value):         # intercept ALL writes
+        raise AttributeError("Config is read-only")
+```
+
+### 4. The descriptor protocol: the engine under `@property`
+
+A descriptor is a class implementing any of `__get__`, `__set__`, or `__delete__`. Instances of it live as class attributes of the managed class and intercept access to a namesake instance attribute. `__set_name__` (Python 3.6+) captures the attribute name automatically, with no factory and no explicit string.
+
+```python
+class Quantity:
+    """A reusable, validating descriptor: a number greater than zero."""
+
+    def __set_name__(self, owner, name):        # called once, at class-creation time
+        self.storage_name = name                # e.g. 'weight' or 'price'
+
+    def __set__(self, instance, value):         # obj.weight = v  →  here
+        if value <= 0:
+            raise ValueError(f"{self.storage_name} must be > 0")
+        instance.__dict__[self.storage_name] = value   # store on the INSTANCE
+
+    def __get__(self, instance, owner):         # obj.weight  →  here
+        if instance is None:
+            return self                         # access via class → return descriptor
+        return instance.__dict__[self.storage_name]
+
+
+class LineItem:
+    weight = Quantity()       # descriptor instances are CLASS attributes
+    price = Quantity()        # __set_name__ gives each its own storage_name
+
+    def __init__(self, description, weight, price):
+        self.description = description
+        self.weight = weight  # → Quantity.__set__
+        self.price = price
+
+item = LineItem("walnuts", 10, 5.0)
+print(item.weight)            # 10 → Quantity.__get__
+# LineItem("bad", -1, 5.0)    # ValueError: weight must be > 0
+```
