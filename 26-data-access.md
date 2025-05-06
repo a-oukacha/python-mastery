@@ -261,3 +261,91 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 router = APIRouter()
+
+def get_repo(session: AsyncSession = Depends(get_session)) -> SqlDocumentRepository:
+    return SqlDocumentRepository(session)
+
+class DocumentOut(BaseModel):
+    id: int
+    title: str
+    model_config = {"from_attributes": True}      # read straight off the ORM object
+
+@router.get("/documents/{doc_id}", response_model=DocumentOut)
+async def read_document(doc_id: int, repo: SqlDocumentRepository = Depends(get_repo)):
+    doc = await repo.get(doc_id)
+    if doc is None:
+        raise HTTPException(404)
+    return doc
+
+@router.post("/documents", response_model=DocumentOut, status_code=201)
+async def create_document(
+    body: dict, session: AsyncSession = Depends(get_session),
+    repo: SqlDocumentRepository = Depends(get_repo),
+):
+    # both depend on the SAME per-request session (FastAPI caches the dependency)
+    doc = await repo.add(Document(title=body["title"], body=body["body"], author_id=body["author_id"]))
+    await session.commit()                        # the request boundary commits
+    return doc
+```
+
+### The Mongo variant: Motor for unstructured docs
+
+When a document's payload is schemaless (varying metadata, nested arbitrary JSON, no relations),
+a document store fits better than forcing it into columns.
+
+```python
+# mongo_repository.py
+from motor.motor_asyncio import AsyncIOMotorClient
+from bson import ObjectId
+
+client = AsyncIOMotorClient("mongodb://localhost:27017")
+db = client.docs_service
+
+class MongoDocumentRepository:
+    def __init__(self) -> None:
+        self._col = db.documents
+
+    async def add(self, payload: dict) -> str:
+        result = await self._col.insert_one(payload)     # await — non-blocking
+        return str(result.inserted_id)
+
+    async def get(self, doc_id: str) -> dict | None:
+        return await self._col.find_one({"_id": ObjectId(doc_id)})
+
+    async def search(self, tag: str) -> list[dict]:
+        cursor = self._col.find({"tags": tag}).limit(50)
+        return [d async for d in cursor]                  # async iteration over the cursor
+```
+
+The async shape is the same as SQLAlchemy, awaiting the I/O and iterating the cursor with `async for`,
+but there is no schema, no migrations, and no joins. For typed Mongo models, Beanie or ODMantic layer
+Pydantic over Motor; Beanie gives you `Document` base classes and `await Doc.find(...).to_list()`,
+providing an ORM-like feel with validation.
+
+---
+
+## Tiered notes
+
+**Senior developer.** Prefer `scalars()` for entity queries and `.one_or_none()` or `.one()` over
+`.first()`. `.one()` asserts exactly one row and raises otherwise, which catches duplicate-key bugs
+early instead of silently taking row zero. Reach for `session.get(Model, pk)` for primary-key lookups;
+it short-circuits on the identity map and reads more clearly than a `select().where(pk)`.
+
+**Operations and platform.** The connection pool is your blast radius. `create_async_engine` defaults
+to `pool_size=5, max_overflow=10`, so under load that is 15 connections per process, and N replicas can
+exhaust the Postgres `max_connections` limit quickly. Size it deliberately and put PgBouncer in front
+for many small replicas, using `poolclass=NullPool` in the app so that PgBouncer does the pooling. Set
+`pool_pre_ping=True` to survive dropped connections after database restarts. Run Alembic in an
+init-container or job, never on app startup, because startup migrations race across replicas.
+
+**Architecture.** The repository Protocol is your seam for the hexagonal port and adapter split
+(ch. 14). Keep domain logic depending on `DocumentRepository` rather than `AsyncSession`, and you can
+swap SQL for Mongo, or stub it in tests, without touching the domain. Decide transaction ownership
+explicitly: the request boundary commits and repositories never do. This keeps a use case's writes
+atomic and prevents the half-committed states that an "every method commits" approach produces. SQL
+versus document store is a bounded-context decision: relational for the transactional core (orders,
+accounts, referential integrity), document for the schemaless edges (logs, drafts, CMS payloads).
+
+**Applied to ML and LLM systems.** A RAG system needs a third access pattern next to SQL and document:
+similarity search over embeddings. Do not add a separate store prematurely. Store the vector alongside
+the row with pgvector, so the chunk text, its metadata, and its embedding stay in one transaction and
