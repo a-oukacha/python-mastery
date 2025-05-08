@@ -80,3 +80,86 @@ There are three moving parts: the app (configuration), the task (a decorated fun
 ```python
 # celery_app.py
 from celery import Celery
+
+celery = Celery(
+    "rag_jobs",
+    broker="amqp://guest@localhost//",        # RabbitMQ (AMQP). Redis: "redis://localhost:6379/0"
+    backend="redis://localhost:6379/1",       # result backend — separate from in-proc memory
+)
+celery.conf.update(
+    task_acks_late=True,                # ack AFTER success → survives a worker crash mid-task
+    task_reject_on_worker_lost=True,    # requeue if the worker dies
+    result_expires=3600,                # don't leak results forever
+)
+```
+
+```python
+# tasks.py
+from celery_app import celery
+from .rag import run_extraction   # your slow LLM call
+
+@celery.task(
+    bind=True,                          # gives `self` → access to self.retry, self.request.id
+    autoretry_for=(TimeoutError, ConnectionError),
+    retry_backoff=True,                 # exponential backoff between retries
+    retry_backoff_max=120,
+    retry_jitter=True,                  # add randomness → avoid thundering herd
+    max_retries=5,
+    acks_late=True,
+)
+def extract_document(self, doc_id: str) -> dict:
+    # IDEMPOTENCY: this may run more than once (retry, redelivery). Make it safe to repeat.
+    return run_extraction(doc_id)       # whatever this returns lands in the result backend
+```
+
+Calling the task, the producer side, in your FastAPI endpoint:
+
+```python
+# main.py
+from fastapi import FastAPI
+from celery.result import AsyncResult
+from .tasks import extract_document
+from .celery_app import celery
+
+app = FastAPI()
+
+@app.post("/jobs")
+def submit(doc_id: str):
+    async_result = extract_document.delay(doc_id)       # .delay() = shorthand for apply_async
+    # .apply_async() when you need options: countdown=, eta=, queue=, priority=
+    return {"job_id": async_result.id}                  # hand the client a polling handle
+
+@app.get("/jobs/{job_id}")
+def status(job_id: str):
+    res = AsyncResult(job_id, app=celery)
+    if not res.ready():
+        return {"status": res.status}                   # PENDING / STARTED / RETRY
+    if res.failed():
+        return {"status": "FAILURE", "error": str(res.result)}
+    return {"status": "SUCCESS", "result": res.result}  # res.get() blocks — DON'T in an endpoint
+```
+
+```bash
+# Start the worker fleet (a SEPARATE process from your API):
+celery -A tasks worker --loglevel=info --concurrency=4
+# Periodic tasks (the @Scheduled / Quartz equivalent) — yet another process:
+celery -A tasks beat --loglevel=info
+# Live inspection (Flower web UI, or the CLI):
+celery -A tasks inspect active
+```
+
+Never call `res.get()`, which blocks, inside a request handler. Doing so turns an async job back into a
+synchronous one and ties up a worker for the full duration. Poll with `.ready()`, or push via SSE or
+WebSocket (below).
+
+### Tier 3: pushing results back through SSE and WebSocket
+
+SSE is one-way, server to client, over plain HTTP, with automatic reconnect, and is the right tool for
+streaming LLM tokens and job progress:
+
+```python
+import asyncio, json
+from fastapi import FastAPI
+from fastapi.responses import StreamingResponse
+
+app = FastAPI()
