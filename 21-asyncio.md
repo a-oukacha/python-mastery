@@ -62,3 +62,67 @@ async def sequential() -> list[int]:
 
 async def concurrent() -> list[int]:
     return await asyncio.gather(*(call(n) for n in range(3)))  # ❷ ~1s — overlapped
+
+async def main() -> None:
+    t = time.perf_counter(); await sequential();  print(f"seq:  {time.perf_counter()-t:.1f}s")
+    t = time.perf_counter(); await concurrent();  print(f"conc: {time.perf_counter()-t:.1f}s")
+
+asyncio.run(main())
+# seq:  3.0s
+# conc: 1.0s
+```
+
+A loop of `await`s is sequential. This is a common mistake for engineers coming from Java, because the code looks concurrent and is not. `gather`, by contrast, schedules all coroutines as tasks and runs them concurrently; results come back in argument order. `gather(..., return_exceptions=True)` collects exceptions as values instead of failing fast.
+
+Structured concurrency with `asyncio.TaskGroup` (3.11+) is the current default. `gather` has a flaw: if one task fails, the others keep running, orphaned. `TaskGroup` addresses this. If any task raises, the group cancels the siblings and the `async with` exits, re-raising as an `ExceptionGroup`.
+
+```python
+async def main() -> None:
+    async with asyncio.TaskGroup() as tg:        # ❶ a scope that owns its tasks
+        t1 = tg.create_task(call(1))
+        t2 = tg.create_task(call(2))
+    # ❷ implicit await here — block exits only when ALL tasks finish
+    print(t1.result(), t2.result())              # 10 20
+```
+
+The `async with` block is the equivalent of Java try-with-resources, but for concurrent tasks: lifetimes are bounded by the block. No explicit `await` is needed, because leaving the `async with` waits for every child. If one fails, the rest are cancelled and you get an `ExceptionGroup` (handled with `except* SomeError:`). Prefer `TaskGroup` over `gather` for new code; reach for `gather` only when you specifically want fail-soft (`return_exceptions=True`) semantics.
+
+Timeouts as a scope, with `asyncio.timeout()` (3.11+):
+
+```python
+async def main() -> None:
+    try:
+        async with asyncio.timeout(0.5):    # cancels the body if it overruns
+            await call(1)                    # call() sleeps 1s → overruns
+    except TimeoutError:
+        print("too slow")                    # raised OUTSIDE the with-block
+```
+
+`asyncio.timeout(s)` cancels whatever runs inside it after `s` seconds and turns the resulting `CancelledError` into `TimeoutError`. It is the asyncio replacement for the older `asyncio.wait_for(coro, timeout)` and composes well with `TaskGroup`.
+
+Never block the loop; offload to a thread (see ch20):
+
+```python
+import asyncio, time
+
+def cpu_or_blocking() -> int:
+    time.sleep(2)                # ❌ blocking syscall: would freeze the loop if awaited inline
+    return 99
+
+async def main() -> None:
+    result = await asyncio.to_thread(cpu_or_blocking)  # ✅ runs in a worker thread
+    print(result)
+```
+
+`time.sleep`, `requests.get`, synchronous DB drivers, `open().read()`, and heavy CPU loops all block the single thread. Wrap them in `asyncio.to_thread()` (a thin wrapper over a `ThreadPoolExecutor`, ch20) so the loop stays free to service other coroutines. For CPU-bound work, offload to a process pool (`loop.run_in_executor` with a `ProcessPoolExecutor`), since threads do not help past the GIL.
+
+`async with`, `async for`, and async generators (see ch17):
+
+```python
+async def stream_tokens(prompt: str):        # async generator → async iterator
+    for tok in ("Hello", " ", "world"):
+        await asyncio.sleep(0.05)            # simulate network chunks
+        yield tok
+
+async def main() -> None:
+    async with asyncio.timeout(5):           # async context manager
