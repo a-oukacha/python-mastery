@@ -152,3 +152,79 @@ item = LineItem("walnuts", 10, 5.0)
 print(item.weight)            # 10 → Quantity.__get__
 # LineItem("bad", -1, 5.0)    # ValueError: weight must be > 0
 ```
+
+An important detail: state lives in `instance.__dict__`, not on the descriptor. There are only two `Quantity` instances (`LineItem.weight` and `LineItem.price`), shared by all `LineItem` objects, so storing per-instance state on the descriptor would make every object overwrite every other.
+
+### 5. Reusable validators via a `Validated` base (the ORM and Pydantic pattern)
+
+This is how Django, SQLAlchemy, and Pydantic fields work: a base descriptor handles storage, and subclasses supply only the validation rule (the Template Method pattern):
+
+```python
+import abc
+
+class Validated(abc.ABC):
+    def __set_name__(self, owner, name):
+        self.storage_name = name
+
+    def __set__(self, instance, value):
+        value = self.validate(self.storage_name, value)   # self-delegate
+        instance.__dict__[self.storage_name] = value
+
+    def __get__(self, instance, owner):
+        if instance is None:
+            return self
+        return instance.__dict__[self.storage_name]
+
+    @abc.abstractmethod
+    def validate(self, name, value):
+        """Return a validated/normalized value, or raise ValueError."""
+
+
+class Quantity(Validated):
+    def validate(self, name, value):
+        if value <= 0:
+            raise ValueError(f"{name} must be > 0")
+        return value
+
+
+class NonBlank(Validated):
+    def validate(self, name, value):
+        value = value.strip()              # normalize while we're here
+        if not value:
+            raise ValueError(f"{name} cannot be blank")
+        return value
+
+
+class LineItem:
+    description = NonBlank()
+    weight = Quantity()
+    price = Quantity()
+
+    def __init__(self, description, weight, price):
+        self.description = description
+        self.weight = weight
+        self.price = price
+```
+
+Three declarative field types, with validation centralized and no boilerplate per field. That is the appeal, and the reason Pydantic and ORM models read like data classes (ch. 13).
+
+### 6. Data versus non-data descriptors: lookup precedence
+
+A single rule explains attribute lookup:
+
+| Kind | Defines | Precedence vs instance `__dict__` | Examples |
+|---|---|---|---|
+| Data (overriding) | `__set__` (and/or `__delete__`) | Wins; shadows instance dict | `property`, `Quantity`, ORM/Django fields |
+| Non-data (non-overriding) | only `__get__` | Loses; instance dict shadows it | methods, `classmethod`, `functools.cached_property` |
+
+```python
+class Over:
+    def __get__(self, i, o): return "descriptor"
+    def __set__(self, i, v): pass            # has __set__ → DATA descriptor
+
+class NonOver:
+    def __get__(self, i, o): return "descriptor"   # only __get__ → NON-DATA
+
+class M:
+    over = Over()
+    non_over = NonOver()
