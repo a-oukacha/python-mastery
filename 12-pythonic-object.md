@@ -77,3 +77,82 @@ class Span:
             return NotImplemented          # let the OTHER side try; don't force False
         return self._key() == other._key()
 
+    def __hash__(self) -> int:
+        return hash(self._key())           # hash a tuple of the same fields used in __eq__
+```
+
+Three points a Java developer must internalize:
+
+1. Return `NotImplemented`, not `False`, when the other operand is an unknown type. This lets Python try the reflected operation (`other.__eq__(self)`), which is the symmetry the operator protocol depends on (ch. 16). Returning `False` short-circuits that.
+2. `__hash__` must use the same fields as `__eq__`, or you break the contract `a == b` implies `hash(a) == hash(b)` (ch. 05) and your objects vanish from sets. Hashing a tuple of the key fields is the idiomatic single line.
+3. If you define `__eq__` and omit `__hash__`, the object is unhashable. To verify:
+
+```python
+class Mutable:
+    def __eq__(self, other): return True   # defined __eq__, no __hash__
+
+hash(Mutable())   # TypeError: unhashable type: 'Mutable'
+```
+
+### Immutability so hashability is honest
+
+A hashable object's value must never change, or it gets lost in its own `set`. We store state in `_`-prefixed fields and expose each through a read-only `@property` (full treatment in ch. 22). The constructor validates invariants and writes the private fields directly:
+
+```python
+class Span:
+    __slots__ = ("_text", "_start", "_end", "_label")          # no per-instance __dict__ (see below)
+
+    def __init__(self, text: str, start: int, end: int, label: str = "") -> None:
+        if start < 0 or end < start:
+            raise ValueError(f"invalid offsets: start={start}, end={end}")
+        self._text, self._start, self._end, self._label = text, start, end, label
+
+    @property                          # read-only: getter, no setter -> assignment raises
+    def start(self) -> int: return self._start
+    # ... text, end, label follow the same one-line pattern ...
+
+    @property
+    def length(self) -> int:           # COMPUTED, not stored — Java would write getLength()
+        return self._end - self._start
+```
+
+There is no `private final` in Python. A read-only `@property` (a getter with no setter) raises `AttributeError` on assignment, and that is our enforcement layer. It is a cover on a switch, not a lock: a determined caller can still call `object.__setattr__(span, "_start", 0)`. Python's stance is that everyone involved is a consenting adult; if you reach past the property, you own the breakage.
+
+### `__format__`: own the format mini-language
+
+```python
+    def __format__(self, spec: str = "") -> str:
+        if spec == "label":
+            return self._label or "O"          # 'O' = outside, IOB convention
+        if spec == "iob":
+            return f"{self._label or 'O'}:{self._start}-{self._end}"
+        if spec == "" or spec == "s":
+            return str(self)
+        raise ValueError(f"unknown format spec {spec!r} for Span")
+
+# f-strings, format(), and str.format() all delegate to __format__:
+print(f"{s:label}")   # GPE
+print(f"{s:iob}")     # GPE:11-17
+print(format(s))      # 'Berlin'@11:17 [GPE]   (empty spec -> __str__)
+```
+
+The text after the `:` in `f"{obj:spec}"` is handed verbatim to `__format__` as `spec`. You define the vocabulary. The default object behavior is that an empty spec returns `str(self)`, and a non-empty spec on an object without `__format__` raises `TypeError`, so define it the moment you want custom display codes.
+
+### `classmethod` (alternative constructors) versus `staticmethod`
+
+```python
+import re
+
+class Span:
+    # ... (init etc. above) ...
+
+    @classmethod
+    def from_match(cls, m: "re.Match", label: str = "") -> "Span":
+        # ALTERNATIVE CONSTRUCTOR — note cls(...), so subclasses build subclass instances
+        return cls(m.group(), m.start(), m.end(), label)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Span":
+        return cls(d["text"], d["start"], d["end"], d.get("label", ""))
+
+    @staticmethod
