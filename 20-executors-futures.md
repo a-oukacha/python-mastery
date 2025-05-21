@@ -65,3 +65,70 @@ with ThreadPoolExecutor(max_workers=4) as ex:
 
 `result()` blocks the caller until the task finishes, then returns the value or re-raises whatever the task raised. This exception propagation is an important feature: errors do not vanish into a worker.
 
+### `executor.map`: one callable, many inputs, results in order
+
+```python
+from concurrent.futures import ThreadPoolExecutor
+
+urls = [f"https://api/{i}" for i in range(6)]
+
+with ThreadPoolExecutor(max_workers=4) as ex:
+    for result in ex.map(fetch, urls):   # results yielded in INPUT order
+        print(result)
+```
+
+`map` is the `invokeAll` equivalent: one function across an iterable. It returns a lazy generator whose `__next__` calls each future's `result()`, so results come back in submission order rather than completion order, and an exception is re-raised when you iterate to that position.
+
+### `as_completed`: results as they finish
+
+When you want each result the moment it is ready, and possibly from different callables, combine `submit` with `as_completed`. This is the equivalent of `ExecutorCompletionService`.
+
+```python
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+with ThreadPoolExecutor(max_workers=4) as ex:
+    futs = {ex.submit(fetch, u): u for u in urls}   # map future -> its input
+    for fut in as_completed(futs):                   # COMPLETION order
+        url = futs[fut]
+        try:
+            print(url, "->", fut.result())           # won't block: it's done
+        except Exception as exc:
+            print(url, "FAILED:", exc)               # per-task error handling
+```
+
+Keying a dict by future is the idiom for recovering which input a finished future belongs to, since `as_completed` returns them out of order.
+
+### Swapping pools: the one-line change
+
+The shared interface lets you take a CPU-bound job and switch from threads to processes by changing only the constructor.
+
+```python
+from concurrent.futures import ProcessPoolExecutor   # was ThreadPoolExecutor
+
+def tokenize(doc: str) -> int:                        # CPU-bound, must be top-level (picklable!)
+    return sum(1 for _ in doc.split())
+
+if __name__ == "__main__":                            # required guard for ProcessPool on spawn
+    docs = ["lorem ipsus " * 1000] * 8
+    with ProcessPoolExecutor(max_workers=4) as ex:    # ← the ONLY line that changed
+        print(list(ex.map(tokenize, docs)))
+```
+
+Note that `ProcessPoolExecutor` requires the `if __name__ == "__main__":` guard and top-level, importable functions, because child processes re-import the module. A lambda or nested function will not pickle.
+
+### `wait`, timeouts, exceptions
+
+```python
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED, TimeoutError
+
+with ThreadPoolExecutor() as ex:
+    futs = [ex.submit(fetch, u) for u in urls]
+    done, not_done = wait(futs, timeout=2, return_when=FIRST_COMPLETED)
+    print(len(done), "done,", len(not_done), "still running")
+
+    # per-future timeout
+    try:
+        futs[0].result(timeout=0.01)
+    except TimeoutError:
+        print("not ready in 10ms")
+
