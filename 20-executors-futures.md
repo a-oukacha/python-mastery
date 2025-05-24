@@ -132,3 +132,70 @@ with ThreadPoolExecutor() as ex:
     except TimeoutError:
         print("not ready in 10ms")
 
+    # inspect failure without raising
+    f = ex.submit(lambda: 1 / 0)
+    print(f.exception())                    # ZeroDivisionError instance (None if it succeeded)
+```
+
+`wait` provides the Java `invokeAny` and partial-completion control; `as_completed` is usually more convenient for streaming. `exception()` returns the raised exception object instead of re-raising it, which is useful for logging.
+
+### Cancellation and its limit
+
+```python
+fut = ex.submit(slow_task)
+fut.cancel()        # True only if it was still queued; False once it's running
+```
+
+You can drop queued work, but you cannot interrupt a running callable; there is no equivalent of `Thread.interrupt()`. Design tasks to be short, or have them check a shared `threading.Event` flag for cooperative cancellation. Process pools cannot do even that cleanly, so the option there is to kill the pool.
+
+---
+
+## In practice
+
+An ML serving pipeline has two different parallel workloads. `concurrent.futures` handles both with the same API, and you pick the pool to match whether the work is CPU-bound or I/O-bound.
+
+**(1) CPU-bound: parallel batch feature extraction across a `ProcessPoolExecutor`.**
+
+```python
+from concurrent.futures import ProcessPoolExecutor
+import numpy as np
+
+def extract_features(batch: np.ndarray) -> np.ndarray:
+    # heavy CPU: normalize, FFT, polynomial features... releases no GIL benefit on threads
+    x = (batch - batch.mean(axis=0)) / (batch.std(axis=0) + 1e-9)
+    return np.hstack([x, x**2, np.fft.rfft(x, axis=0).real])
+
+def run_feature_pipeline(batches: list[np.ndarray]) -> list[np.ndarray]:
+    with ProcessPoolExecutor() as ex:           # default workers = os.cpu_count()
+        return list(ex.map(extract_features, batches, chunksize=4))
+```
+
+`chunksize` batches submissions per process. It is important for `ProcessPoolExecutor` to amortize pickling overhead when there are many small tasks. With threads this work would be GIL-bound; with processes it achieves real multicore throughput (ch. 19).
+
+**(2) I/O-bound: fan out embedding-API calls across a `ThreadPoolExecutor`, streaming with `as_completed`.**
+
+```python
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import httpx
+
+def embed(client: httpx.Client, text: str) -> list[float]:
+    r = client.post("https://api.provider/v1/embeddings", json={"input": text})
+    r.raise_for_status()
+    return r.json()["data"][0]["embedding"]
+
+def embed_all(texts: list[str], max_workers: int = 16) -> dict[str, list[float]]:
+    out: dict[str, list[float]] = {}
+    with httpx.Client(timeout=30) as client, ThreadPoolExecutor(max_workers) as ex:
+        futs = {ex.submit(embed, client, t): t for t in texts}
+        for fut in as_completed(futs):
+            text = futs[fut]
+            try:
+                out[text] = fut.result()
+            except httpx.HTTPError as exc:
+                print(f"embed failed for {text[:30]!r}: {exc}")   # isolate one failure
+    return out
+```
+
+`as_completed` lets you process embeddings the instant each request returns instead of waiting for the slowest, and lets you wrap each `result()` so one failed API call does not sink the batch. Pair the task function with a retry decorator (ch. 09) for transient 429 and 503 responses. For hundreds of concurrent requests, `asyncio` (ch. 21) scales further than a thread pool, but for tens to low hundreds, a `ThreadPoolExecutor` is simpler and sufficient.
+
+---
