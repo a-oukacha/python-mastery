@@ -349,3 +349,91 @@ accounts, referential integrity), document for the schemaless edges (logs, draft
 **Applied to ML and LLM systems.** A RAG system needs a third access pattern next to SQL and document:
 similarity search over embeddings. Do not add a separate store prematurely. Store the vector alongside
 the row with pgvector, so the chunk text, its metadata, and its embedding stay in one transaction and
+one query. The retrieval query is `ORDER BY embedding <=> :q LIMIT k`, a cosine-distance k-NN, and
+SQLAlchemy exposes the `<=>` operator as `.cosine_distance(...)`. On build versus buy, pgvector with an
+HNSW index is the right default to moderate scale; reach for a dedicated vector database such as Qdrant
+or Milvus only when you outgrow it, with sharded billions of vectors and hybrid or filtered ANN at high
+QPS. Embeddings come from a model call, for example an embeddings endpoint; see ch. 21 for keeping that
+I/O off the event loop.
+
+```python
+from pgvector.sqlalchemy import Vector
+from sqlalchemy import Index, select
+from sqlalchemy.orm import Mapped, mapped_column
+
+class Chunk(Base):
+    __tablename__ = "chunk"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    text: Mapped[str]
+    doc_id: Mapped[int]                                   # filter + join back to the source row
+    embedding: Mapped[list[float]] = mapped_column(Vector(1536))  # one embedding per chunk
+    __table_args__ = (
+        Index("ix_chunk_hnsw", "embedding",
+              postgresql_using="hnsw",
+              postgresql_with={"m": 16, "ef_construction": 64},
+              postgresql_ops={"embedding": "vector_cosine_ops"}),
+    )
+
+def retrieve(session, query_vec: list[float], k: int = 5) -> list[Chunk]:
+    stmt = select(Chunk).order_by(Chunk.embedding.cosine_distance(query_vec)).limit(k)
+    return list(session.scalars(stmt))                    # nearest-neighbour chunks, ready for the prompt
+```
+
+---
+
+## Senior reflexes
+
+- The first move on any async query that touches a relationship is to add
+  `.options(selectinload(...))`. Without it you hit `MissingGreenlet` at runtime; treat that error as a
+  forgotten eager-load rather than a configuration problem.
+- Treat N+1 as you would in Hibernate: when you see it, reach for `selectinload` or `joinedload`. Turn
+  on `echo=True` in development and watch the SQL count, since one logical fetch should be one or two
+  queries.
+- Set `expire_on_commit=False` on every async sessionmaker. Otherwise attribute access after commit
+  triggers a refresh, which becomes lazy I/O and crashes. This is the most common async-SQLAlchemy
+  trap.
+- A sync driver in an async path is a silent disaster. `postgresql://...` (sync psycopg) inside
+  `create_async_engine` blocks the event loop. The URL must say `+asyncpg` (ch. 21).
+- Repositories return domain objects and the boundary commits. If a repository method calls `commit()`,
+  that indicates lost transaction control.
+
+---
+
+## Anti-patterns and gotchas
+
+- **Expecting Spring Data magic.** There is no `findByTitleContaining`. Writing a string-parsing
+  query-method dispatcher to fake it reinvents a worse JPQL. Write `select()`, which is typed and
+  composable.
+- **Lazy loading in async.** Returning an ORM object and serializing a relationship you did not
+  eager-load produces `MissingGreenlet` mid-response. Load what the response needs up front.
+- **One session per app, or per call, instead of per request.** A long-lived shared `Session` is not
+  thread-safe or task-safe and leaks the identity map across requests. Use one session per request,
+  through the `yield` dependency.
+- **Forgetting `await`.** `session.scalars(stmt)` without `await` returns a coroutine rather than rows,
+  and you get cryptic "coroutine has no attribute" errors. Every database call in async is awaited.
+- **Calling `create_all()` in production.** It is convenient in development but a disaster in
+  production, because it ignores existing schema drift and never alters columns. Use Alembic, with
+  `alembic revision --autogenerate`, and review the script, since autogenerate misses renames and some
+  constraint changes, the same way you use Flyway.
+- **Reaching for Mongo to avoid migrations.** Schemaless means schema-on-read, so the schema moves into
+  every consumer. This is fine for genuinely unstructured data but a liability for relational data with
+  invariants you then enforce by hand.
+
+---
+
+## Practice
+
+1. **Repository and transaction boundary.** Implement `SqlDocumentRepository.update(doc_id, title)`
+   using dirty tracking: load, mutate, and let the boundary commit. Add a `delete`. Write a pytest that
+   uses an in-memory async SQLite (`sqlite+aiosqlite://`) engine and asserts that a rolled-back
+   transaction, caused by an exception in the endpoint, leaves no row. Verify with `echo=True` that the
+   update emits exactly one UPDATE.
+2. **Kill an N+1.** Seed 50 authors with 5 documents each. Write the naive `select(Author)` loop that
+   touches `a.documents`, count and log the queries, then fix it with `selectinload` and confirm the
+   count drops to 2. Repeat with `joinedload` and compare the emitted SQL.
+3. **Polyglot persistence.** Define the `DocumentRepository` Protocol once. Implement both the
+   SQLAlchemy adapter and the Motor adapter behind it. Write one set of use-case tests that run against
+   both adapters through a parametrized fixture, proving that the domain code is storage-agnostic, which
+   is the hexagonal payoff (ch. 14).
+
+Next: [27. REST and GraphQL API Design](27-rest-graphql.md)
