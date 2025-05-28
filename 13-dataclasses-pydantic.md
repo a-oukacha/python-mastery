@@ -207,3 +207,73 @@ inv2 = ExtractedInvoice.model_validate({"invoice_number": "INV-8", "total": 9, "
 When validation fails, you get a structured, multi-error report rather than a stack trace:
 
 ```python
+try:
+    ExtractedInvoice.model_validate(
+        {"invoice_number": "", "total": -5, "currency": "xx",
+         "line_item_total": 5, "issued_at": "nope"})
+except ValidationError as e:
+    print(e.errors())            # list of dicts: loc, msg, type, input — ideal for a 422 response body
+```
+
+The `field_validator` modes are as follows: `mode="before"` runs on raw input (to coerce or clean an unusual LLM date format), and `mode="after"` (the default) runs on the typed value. `model_validator(mode="after")` is where cross-field invariants live, the part [LLM ch.03](../../llm-architecture-patterns-home/patterns/03-structured-generation.md) calls the anti-corruption layer: JSON Schema guarantees shape, but only this enforces that `total` equals the sum of line items.
+
+### 4. Generate a JSON Schema from the model
+
+Pydantic emits the JSON Schema that drives strict structured output. It is one source of truth for both the prompt's schema and the validator (see ch.03's anti-pattern of "schema and prompt drifting apart"):
+
+```python
+schema = ExtractedInvoice.model_json_schema()   # → dict, feed to the LLM API's response_format / tool input_schema
+```
+
+---
+
+## In practice: an LLM extraction endpoint
+
+The domain is an extraction service that turns a free-text invoice into a validated record. Pydantic is the structured-output schema at the model boundary, and a `@dataclass` carries internal pipeline state that never leaves the process. This is the division of labor the whole chapter is about.
+
+```python
+from dataclasses import dataclass, field
+from pydantic import BaseModel, Field, ValidationError
+
+# ── BOUNDARY: untrusted LLM JSON → validated domain object ──────────────────
+class InvoiceExtraction(BaseModel):
+    """The structured-output schema. Its JSON Schema is sent to the model;
+    its validators are the anti-corruption layer (LLM patterns ch.03)."""
+    invoice_number: str = Field(min_length=1)
+    total: float = Field(gt=0)
+    currency: str = Field(pattern=r"^[A-Z]{3}$")
+    confidence: float = Field(ge=0, le=1)
+
+# ── INTERNAL: trusted, mutable pipeline state — a plain dataclass ───────────
+@dataclass(slots=True)
+class ExtractionRun:
+    request_id: str
+    raw_input: str
+    attempts: int = 0
+    errors: list[str] = field(default_factory=list)      # default_factory — never []
+    result: InvoiceExtraction | None = None
+
+def run_extraction(run: ExtractionRun, model_json: str, *, max_attempts: int = 3) -> ExtractionRun:
+    """Bounded repair loop — exactly LLM ch.03's pattern."""
+    run.attempts += 1
+    try:
+        run.result = InvoiceExtraction.model_validate_json(model_json)   # shape + semantics in one call
+    except ValidationError as e:
+        run.errors.append(str(e))
+        if run.attempts >= max_attempts:
+            raise RuntimeError(f"extraction failed after {run.attempts} attempts") from e
+        # ...re-prompt the model with e.errors() appended, then recurse
+    return run
+
+run = ExtractionRun(request_id="req-42", raw_input="Invoice INV-7, total €120.50 ...")
+run = run_extraction(run, '{"invoice_number":"INV-7","total":120.5,"currency":"EUR","confidence":0.97}')
+print(run.result.total, run.attempts)        # 120.5 1
+```
+
+The reason to split them is that `InvoiceExtraction` pays for validation because the data is untrusted; it parses the model's JSON. `ExtractionRun` is your own bookkeeping: mutable, never serialized, and never validated. Wrapping it in `BaseModel` would tax every field assignment in the hot loop for no safety, while leaving `InvoiceExtraction` a `@dataclass` would silently accept a `total` of `-5` from a hallucinating model. In FastAPI (ch.24), `InvoiceExtraction` doubles as the response model; the framework calls `model_validate`/`model_dump` and turns `ValidationError` into a `422` for you.
+
+---
+
+## Tiered notes
+
+**Senior developer.** Use `typing.NamedTuple` for small immutable value objects (dict keys, set members, sortable rows), `@dataclass` for internal structure with behavior, and Pydantic only at the boundary. Do not subclass `BaseModel` for objects that never cross a trust boundary, because you pay Rust-core validation per construction for data you control. Use `dataclasses.replace(obj, field=new)` to "modify" a frozen dataclass, which returns a copy, much like mutating a Java record. Apply `field(repr=False)` to secrets so they do not leak into logs.
