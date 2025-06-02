@@ -277,3 +277,73 @@ The reason to split them is that `InvoiceExtraction` pays for validation because
 ## Tiered notes
 
 **Senior developer.** Use `typing.NamedTuple` for small immutable value objects (dict keys, set members, sortable rows), `@dataclass` for internal structure with behavior, and Pydantic only at the boundary. Do not subclass `BaseModel` for objects that never cross a trust boundary, because you pay Rust-core validation per construction for data you control. Use `dataclasses.replace(obj, field=new)` to "modify" a frozen dataclass, which returns a copy, much like mutating a Java record. Apply `field(repr=False)` to secrets so they do not leak into logs.
+
+**Operations and platform.** `pydantic_settings.BaseSettings` is your `@ConfigurationProperties`: typed config loaded from env vars, `.env`, or secrets, validated at startup so a bad config fails the pod's readiness probe instead of erroring at request time. `slots=True` on hot-path dataclasses cuts memory measurably in high-fanout services because there is no per-instance `__dict__`. Pydantic v2's validator core is compiled Rust (`pydantic-core`), so validation is fast, but it is not free; profile before wrapping million-row pipeline rows in `BaseModel`, and use dataclasses or attrs there. Track the Pydantic `ValidationError` rate at the LLM boundary as an SLI, because a rising rate signals model drift or an upstream input change (ch.03).
+
+**Architecture.** The spectrum is the design principle: validate once, at the edge, and trust internally. This is the Anti-Corruption Layer (DDD) made concrete. Pydantic models are the ACL at every untrusted boundary (HTTP, LLM, queue, config), and plain dataclasses are the trusted domain behind it. Own the schema by deriving the LLM's JSON Schema from the Pydantic model (`model_json_schema()`) so the prompt's contract and the validator cannot drift (ch.03). Fluent Python's observation that "a data class can be a code smell" applies: a model that is all data and no behavior, passed around for others to manipulate, is an anemic domain model. The cure is the same as in Java: put behavior on the type or behind a service.
+
+**Applied to ML and LLM systems.** Pydantic v2 is your structured-output layer. Define the desired LLM reply as a `BaseModel`, hand `Model.model_json_schema()` to the API as the tool or response schema (one source of truth, with no hand-written JSON to drift from), then call `model_validate_json(reply)` to turn the model's text back into a typed object. That `model_validate_json` call is the anti-corruption boundary: the schema constrains shape, and validators catch the semantics a schema cannot, such as the rule that `total` must equal the line item.
+
+```python
+from pydantic import BaseModel, Field, ValidationError, field_validator
+
+class ExtractedInvoice(BaseModel):
+    number: str = Field(min_length=1)
+    total: float = Field(gt=0)
+    line_item_total: float = Field(gt=0)
+    currency: str = Field(pattern=r"^[A-Z]{3}$")
+
+    @field_validator("currency")
+    @classmethod
+    def known(cls, v: str) -> str:
+        if v not in {"EUR", "USD", "GBP"}:
+            raise ValueError(f"unsupported currency {v!r}")
+        return v
+
+schema = ExtractedInvoice.model_json_schema()   # → hand to the API's tool input_schema / response_format
+print(schema["required"])                       # ['number', 'total', 'line_item_total', 'currency']
+
+bad_reply = '{"number":"INV-7","total":120.5,"line_item_total":120.5,"currency":"xx"}'
+try:
+    inv = ExtractedInvoice.model_validate_json(bad_reply)   # validate the model's actual output
+except ValidationError as e:
+    print(e.error_count(), "error(s):", e.errors()[0]["msg"])   # 1 error(s): Value error, unsupported currency 'xx'
+    # → re-prompt with e.errors() attached (LLM patterns ch.03's bounded repair loop)
+```
+
+---
+
+## Senior reflexes
+
+- Ask whether the data comes from outside your process. If yes, use a Pydantic `BaseModel`; if no, use a `@dataclass`. This single question resolves most of the choice.
+- On any `list`, `dict`, or `set` default, type `field(default_factory=...)` before the equals sign forms in your head. Avoiding the mutable-default trap should be muscle memory.
+- When you want a Java `record`, use `@dataclass(frozen=True, slots=True)`: immutable, hashable, memory-lean, and free of stray attributes.
+- Reach for `model_validate_json` over `json.loads` plus manual checks the instant you are parsing untrusted JSON. One call replaces a deserialize step, a null-check cascade, and a type-coercion mess.
+- For a cross-field rule the schema cannot express, such as "A must equal B+C," use `@model_validator(mode="after")`. That is your semantic layer; shape validation alone never catches it.
+- For config that must be right at boot, use `BaseSettings`, validated at import time, so it fails fast rather than at the first request.
+
+---
+
+## Anti-patterns and gotchas
+
+- **Mutable default argument or field.** `def f(x=[])` or a dataclass field `tags: list = []` shares one object across all calls or instances. The failure is that state bleeds between requests, a phantom bug that passes every unit test and corrupts data in production. Always use `field(default_factory=list)`.
+- **Trusting `@dataclass` type hints.** `@dataclass class P: x: int` then `P("oops")` is accepted silently; the bad type surfaces three layers deeper as a `TypeError` with no clue where it came from. Hints on a dataclass are not checks. If the data is untrusted, use Pydantic.
+- **Pydantic for everything.** Wrapping internal, trusted, hot-loop state in `BaseModel` adds validation overhead on every construction, plus immutability friction where you wanted a scratch object. Use a dataclass internally.
+- **Pydantic v1 muscle memory.** v2 renamed almost everything: `model_validate` (not `parse_obj`), `model_dump` (not `dict()`), `model_dump_json` (not `json()`), `field_validator` (not `@validator`), and `model_config = ConfigDict(...)` (not `class Config`). v1 spellings either error or silently do nothing. Verify against v2 docs and never write from memory.
+- **`extra` left at default.** Pydantic ignores unknown keys by default, so an LLM that adds a junk field passes silently. For boundary models set `ConfigDict(extra="forbid")` so a drifting schema fails loudly instead of dropping data.
+- **Heavy logic in `__post_init__`.** It is for derived fields and cheap assertions, not I/O or real validation. If you are doing serious validation there, you wanted Pydantic.
+- **Mutating a "frozen" object's nested mutable field.** `frozen=True` blocks rebinding the field, not mutating what it points to; a frozen dataclass with a `list` field can still have items appended. Use a `tuple` for true immutability.
+
+---
+
+## Practice
+
+1. **The boundary split (LLM extraction).** Define a Pydantic `EntityExtraction` model for an LLM-backed knowledge-graph endpoint: `entities: list[Entity]` and `relations: list[Relation]`, where `Relation` has a `pct: float = Field(gt=0, le=100)` and a `model_validator` enforcing that every relation's `from`/`to` resolves to an entity name in the list (referential integrity, the semantic check from [LLM ch.03](../../llm-architecture-patterns-home/patterns/03-structured-generation.md)). Then write a `@dataclass(slots=True) GraphIngestRun` for internal pipeline state. Feed it both a valid payload and one with `pct=140` and a dangling relation; confirm Pydantic catches both.
+
+2. **Records three ways.** Model an immutable `CacheKey(model: str, prompt_hash: str)` as (a) a `NamedTuple`, (b) `@dataclass(frozen=True, slots=True)`, and (c) a Pydantic `BaseModel` with `frozen=True`. Use each as a `dict` key. Measure construction time for 1M instances of each (`timeit`) and write one sentence on when each is the right call.
+
+3. **Fail-fast config.** Build a `Settings(BaseSettings)` for the extraction service: `model_name: str`, `max_attempts: int = Field(ge=1, le=5)`, `api_key: str` (from env). Load it with a missing `api_key` and confirm it raises at startup, not at first request. Then generate `InvoiceExtraction.model_json_schema()` and verify it is the schema you would hand to the LLM's strict structured-output API, closing the loop between this chapter and ch.03.
+
+See also: [12. Special Methods](12-pythonic-object.md) (the hand-rolled version these builders generate for you), [10. Type Hints](10-type-hints.md) (the annotations Pydantic turns into checks), [07. Default Arguments and Closures](07-references-mutability-gc.md) (`default_factory` and the mutable-default trap), and [24. FastAPI](24-fastapi-asgi.md) (Pydantic wired into the request lifecycle).
+
+Next: [14. Protocols, ABCs and Duck Typing](14-protocols-abcs.md)
