@@ -67,3 +67,72 @@ app = FastAPI()
 
 class Item(BaseModel):
     name: str
+    price: float
+    tax: float | None = None
+
+
+@app.put("/items/{item_id}")
+async def update_item(
+    item_id: Annotated[int, Path(ge=0, le=1000)],   # in the path → path param, with constraints
+    q: Annotated[str | None, Query(max_length=50)] = None,  # not in path, scalar → query param
+    item: Item | None = None,                        # not in path, Pydantic model → request body
+) -> dict:
+    return {"item_id": item_id, "q": q, "item": item}
+```
+
+FastAPI's rule: a parameter named in the path is a path parameter; a Pydantic model is the body; any other scalar is a query parameter. `Annotated[int, Path(ge=0, le=1000)]` is the JSR-380 `@Min` and `@Max` equivalent, with constraints declared inline and enforced before your code runs. A bad `item_id` never reaches the function body, and the caller gets a 422 with a precise error list.
+
+### Request/response models with `response_model`
+
+```python
+from pydantic import BaseModel, Field
+
+
+class UserIn(BaseModel):
+    username: str
+    password: str            # accepted on input...
+
+
+class UserOut(BaseModel):
+    username: str            # ...but never serialized back
+
+
+@app.post("/users", response_model=UserOut, status_code=201)
+async def create_user(user: UserIn) -> UserIn:
+    save(user)
+    return user              # FastAPI filters it through UserOut — password is dropped
+```
+
+`response_model=UserOut` is an important feature: even though you `return user` (a `UserIn` with a password), FastAPI re-validates and serializes through `UserOut`, so the password never leaves the process. This is `ResponseEntity<UserOut>` plus Jackson `@JsonView` plus a DTO mapper, in one keyword. It also documents the output schema separately from the input in OpenAPI, since FastAPI emits distinct `UserIn` and `UserOut` schemas automatically.
+
+### Status codes and error handling
+
+```python
+from fastapi import HTTPException
+
+
+@app.get("/items/{item_id}")
+async def read_item(item_id: int) -> Item:
+    found = db.get(item_id)
+    if found is None:
+        raise HTTPException(status_code=404, detail="Item not found")
+    return found
+```
+
+`raise HTTPException(404, "...")` is the equivalent of `throw new ResponseStatusException(NOT_FOUND, ...)`. It produces `{"detail": "Item not found"}` with the right status. Validation errors (422) are produced for you, so you raise only for domain failures.
+
+### `APIRouter`: modular routing, one `@RestController` per feature
+
+```python
+# routers/extraction.py
+from fastapi import APIRouter
+
+router = APIRouter(prefix="/extract", tags=["extraction"])
+
+
+@router.post("/invoice")
+async def extract_invoice(...): ...
+
+
+# main.py
+from routers import extraction
