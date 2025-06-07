@@ -68,3 +68,73 @@ be overloaded), but using it for value equality is a bug waiting on the interner
 
 ### The relative immutability of tuples
 
+A tuple freezes the references it holds, not the objects they point to:
+
+```python
+t1 = (1, 2, [30, 40])
+t2 = (1, 2, [30, 40])
+print(t1 == t2)        # True
+t1[-1].append(99)      # mutate the list INSIDE the "immutable" tuple — legal
+print(t1)              # (1, 2, [30, 40, 99])
+print(t1 == t2)        # False — value changed; identity of t1[-1] never did
+```
+
+This is why a tuple containing a list is unhashable: its hash would change. `final` in Java
+freezes the variable binding; a Python tuple freezes the slots. Neither freezes what lies behind the
+reference.
+
+### Copies are shallow by default
+
+```python
+import copy
+
+original = [1, [10, 20], (30, 40)]
+shallow  = list(original)        # or original[:] or copy.copy(original)
+deep     = copy.deepcopy(original)
+
+original[1].append(99)           # mutate the shared inner list
+print(shallow[1])   # [10, 20, 99]  — shallow copy SHARES the inner list
+print(deep[1])      # [10, 20]      — deep copy duplicated it
+```
+
+`list(x)`, `x[:]`, and `copy.copy(x)` duplicate only the outer container; inner mutable objects stay
+shared. `copy.deepcopy(x)` recursively duplicates everything (and handles reference cycles without
+looping forever). Deep copy is correct but expensive, so use it deliberately.
+
+### Call by sharing: arguments are object-references
+
+```python
+def f(a, b):
+    a += b           # for a list, += is in-place (mutates); for an int/tuple, += rebinds locally
+    return a
+
+nums = [1, 2]
+f(nums, [3, 4])
+print(nums)          # [1, 2, 3, 4]  — caller's list was MUTATED
+
+x = 1
+f(x, 2)
+print(x)             # 1  — int is immutable; the local `a` was rebound, caller untouched
+```
+
+A function can mutate any mutable object you hand it, but it cannot rebind your variable to a
+different object. This is the same as Java reference types, except that in Python it is the only mode.
+
+### The mutable default argument trap (the most common Java-developer gotcha)
+
+Default values are evaluated once, when the `def` runs (at module import), not on each call. A
+mutable default becomes a single shared object that survives across every call:
+
+```python
+def add_item(item, bucket=[]):       # 🚩 ONE list, created at def-time, shared forever
+    bucket.append(item)
+    return bucket
+
+print(add_item("a"))   # ['a']
+print(add_item("b"))   # ['a', 'b']   ← surprise: last call's data is still here
+print(add_item.__defaults__)          # (['a', 'b'],) — the ghost lives on the function object
+```
+
+The `=None` sentinel fix (idiomatic, mandatory):
+
+```python
