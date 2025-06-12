@@ -163,3 +163,85 @@ from fastapi import FastAPI
 from fastapi.responses import StreamingResponse
 
 app = FastAPI()
+
+async def token_stream(prompt: str):
+    async for token in llm_stream(prompt):              # your async LLM client
+        yield f"data: {json.dumps({'token': token})}\n\n"   # SSE frame: "data: ...\n\n"
+    yield "event: done\ndata: {}\n\n"
+
+@app.get("/chat/stream")
+async def chat_stream(prompt: str):
+    return StreamingResponse(token_stream(prompt), media_type="text/event-stream")
+```
+
+A WebSocket is bidirectional, for when the client also sends, as in interactive chat or cancel
+signals:
+
+```python
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+
+app = FastAPI()
+
+@app.websocket("/ws/chat")
+async def ws_chat(ws: WebSocket):
+    await ws.accept()
+    try:
+        while True:
+            prompt = await ws.receive_text()
+            async for token in llm_stream(prompt):
+                await ws.send_text(token)
+            await ws.send_json({"event": "done"})
+    except WebSocketDisconnect:
+        pass    # client left mid-stream — stop generating, free the slot
+```
+
+---
+
+## In practice
+
+Consider an LLM-backed extraction and RAG service. A user uploads a 200-page contract, and the service
+must run a multi-stage RAG extraction (chunk, embed, retrieve, LLM extract, validate) that takes 60 to
+120 seconds, far too long for a single request. The chat endpoint must also stream the model's answer
+token by token to the browser. This is the canonical async-workload shape.
+
+```
+ POST /jobs ──▶ FastAPI ──delay(doc_id)──▶ [RabbitMQ broker] ──▶ Celery worker fleet
+     │                                                                   │ run_extraction()
+     │ {job_id}                                                          │ (retry on TimeoutError,
+     ▼                                                                   │  idempotent on doc_id)
+  client polls GET /jobs/{id} ◀── AsyncResult(id) ◀── [Redis result backend] ◀──┘
+     │  (or subscribes to SSE for live progress)
+     ▼
+  status: SUCCESS → {entities:[...], relations:[...]}
+
+ Streaming chat:  GET /chat/stream ──▶ StreamingResponse ──SSE frames──▶ browser EventSource
+```
+
+The dispatch and polling endpoint, with idempotency and a progress channel:
+
+```python
+from fastapi import FastAPI
+from fastapi.responses import StreamingResponse
+from celery.result import AsyncResult
+import asyncio, json
+
+from .tasks import extract_document
+from .celery_app import celery
+
+app = FastAPI()
+
+@app.post("/jobs", status_code=202)        # 202 Accepted — the REST verb for "queued"
+def submit(doc_id: str):
+    # Idempotency key: reuse the doc_id as the Celery task_id so a duplicate submit
+    # collapses onto the same job instead of running the extraction twice.
+    extract_document.apply_async(args=[doc_id], task_id=f"extract:{doc_id}")
+    return {"job_id": f"extract:{doc_id}"}
+
+@app.get("/jobs/{job_id}/stream")
+async def stream_progress(job_id: str):
+    async def events():
+        res = AsyncResult(job_id, app=celery)
+        while not res.ready():
+            yield f"data: {json.dumps({'status': res.status})}\n\n"
+            await asyncio.sleep(1)          # poll the backend, push to the browser
+        payload = {"status": res.status, "result": res.result if res.successful() else None}
