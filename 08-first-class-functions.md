@@ -85,3 +85,90 @@ print(triple(10))               # 30
 ```
 
 ### `lambda` and its deliberate limits
+
+```python
+add = lambda a, b: a + b        # legal, but PEP 8 says: just use def
+print(add(2, 3))                # 5
+
+# The body is ONE expression. These are syntax errors:
+#   lambda x: x = 1             # no assignment statement
+#   lambda x: (print(x); x)    # no multiple statements
+#   lambda x: return x         # no return statement
+```
+
+Fluent Python, quoting Fredrik Lundh, offers a rule: if a lambda is hard to read, name it. Write a comment for
+what it does, turn the comment into a name, convert it to a `def`, and delete the comment. Lambdas earn their
+keep only as throwaway arguments to higher-order functions.
+
+### The nine flavors of callable
+
+`callable(obj)` is the only safe test. Nine kinds of object accept `()`:
+
+```python
+class Adder:
+    def __call__(self, a, b): return a + b      # 6. callable instance
+def gen():            yield 1                    # 7. generator function
+async def coro():     return 1                   # 8. native coroutine function
+async def agen():     yield 1                    # 9. async generator function
+
+checks = [
+    lambda x: x,        # 1. user-defined function (def or lambda)
+    len,                # 2. built-in function (C)
+    dict.get,           # 3. built-in method (C)
+    Adder.__call__,     # 4. method (defined in a class body)
+    Adder,              # 5. class — calling it runs __new__ then __init__
+    Adder(),            # 6. instance with __call__
+    gen, coro, agen,    # 7,8,9
+]
+print([callable(c) for c in checks])   # all True
+print(callable("not a function"))      # False
+```
+
+### Callable instances: a function with state
+
+A class with `__call__` is the function-with-memory pattern, and the object-oriented root of decorators:
+
+```python
+import random
+class BingoCage:
+    def __init__(self, items):
+        self._items = list(items)        # local copy: no side effects on caller's list
+        random.shuffle(self._items)
+    def __call__(self):                  # invoke the instance like a function
+        try:
+            return self._items.pop()
+        except IndexError:
+            raise LookupError('pick from empty BingoCage')
+
+bingo = BingoCage(range(3))
+print(bingo())          # e.g. 1   — never repeats, unlike random.choice
+print(callable(bingo))  # True
+```
+
+### `operator`: operators as functions (replaces one-trick lambdas)
+
+```python
+from functools import reduce
+from operator import mul, itemgetter, attrgetter, methodcaller
+
+print(reduce(mul, range(1, 6)))              # 120  — instead of lambda a,b: a*b
+
+rows = [('Tokyo', 'JP', 36.9), ('Delhi', 'IN', 21.9), ('Mexico', 'MX', 20.1)]
+print(sorted(rows, key=itemgetter(1)))       # sort by field 1 (country code)
+cc_pop = itemgetter(1, 2)                     # multiple indices -> tuple
+print(cc_pop(rows[0]))                        # ('JP', 36.9)
+
+upcase = methodcaller('upper')               # like obj::method, by name
+print(upcase('hello'))                        # 'HELLO'
+hyphen = methodcaller('replace', ' ', '-')   # freezes extra args too
+print(hyphen('a b c'))                        # 'a-b-c'
+```
+
+### `functools.partial`: freeze arguments (Java's currying, built in)
+
+```python
+from functools import partial
+from operator import mul
+import unicodedata
+
+triple = partial(mul, 3)               # bind first positional arg
