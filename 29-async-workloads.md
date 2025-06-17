@@ -245,3 +245,86 @@ async def stream_progress(job_id: str):
             yield f"data: {json.dumps({'status': res.status})}\n\n"
             await asyncio.sleep(1)          # poll the backend, push to the browser
         payload = {"status": res.status, "result": res.result if res.successful() else None}
+        yield f"data: {json.dumps(payload)}\n\n"
+    return StreamingResponse(events(), media_type="text/event-stream")
+```
+
+**Senior developer.** Stream the job's progress over SSE so the browser never polls a REST endpoint in
+a tight loop. One long-lived connection replaces N requests, and `EventSource` reconnects
+automatically. For the LLM answer itself, stream tokens directly through the `token_stream` shown
+above: time to first token is the user-experience metric that matters, and SSE delivers tokens the
+instant the model emits them. (Cross-links: LLM Architecture Patterns ch. 11 on orchestration and
+durable execution; ch. 21 on asyncio; ch. 24 on FastAPI.)
+
+### RabbitMQ versus Kafka: queue versus log
+
+Celery's broker is usually RabbitMQ or Redis, but the deeper architectural choice is between a message
+broker and an event log:
+
+| | RabbitMQ (queue) | Kafka (log) |
+|---|---|---|
+| Model | message is *consumed and removed* | append-only log; messages *retained*, re-readable |
+| Java analogy | JMS / `@RabbitListener` | `@KafkaListener` |
+| Best for | task dispatch, RPC, work distribution (Celery's home) | event streaming, replay, multiple independent consumers, audit |
+| Delivery | competing consumers split the queue | each consumer group reads the whole partition |
+| Ordering | per-queue, weak under concurrency | strong per-partition |
+| Reach for it | "do this job once, somewhere" | "this *happened*; many things care; I may replay" |
+
+**Architecture.** Celery and RabbitMQ are the right tool for commands such as "extract this doc."
+Kafka is the right substrate for events such as "a doc was extracted" that fan out to many consumers
+and may need replay, including analytics, a search indexer, and an audit trail. They coexist: Celery
+runs the job, then publishes a domain event to Kafka. Do not force every async workload through Celery,
+because an event is not a task. (Cross-link: LLM Architecture Patterns ch. 10 on event-driven design
+and sagas.)
+
+### Saga and outbox at a high level
+
+There are two distributed-systems patterns you will recognize from Java:
+
+- **Saga:** a long-running transaction split into local steps, each with a compensating action on
+  failure, with no distributed 2PC. Celery's `chain`, `group`, and `chord` express the happy path,
+  while the compensations are tasks you trigger in the error handler. (LLM Architecture Patterns
+  ch. 10.)
+- **Outbox:** to publish an event and commit a database row atomically, write the event to an `outbox`
+  table in the same transaction, then have a relay task ship it to the broker. This solves the
+  dual-write problem, since you cannot atomically commit a database row and a broker message. It is
+  identical to the Spring and Debezium outbox pattern.
+
+---
+
+## Tiered notes
+
+**Senior developer.** Make every Celery task idempotent, because it will run more than once through
+`acks_late` redelivery, retries, and at-least-once brokers. Key off a stable business id such as the
+`doc_id`, check whether the work is already done first, and use an idempotency key as the `task_id` so
+that duplicate submissions collapse. Keep task arguments small and serializable, passing ids rather
+than objects or ORM instances, because they are JSON-encoded onto the broker. Pass a primary key and
+let the worker re-fetch.
+
+**Operations and platform.** Celery is three deployables, not one: the API, the worker fleet
+(`celery worker`), and beat (`celery beat`). They scale independently. The worker is where your CPU- or
+GPU-bound extraction lives, so size and autoscale it on queue depth rather than request rate. Monitor
+with Flower, or export queue length, task latency, and retry and failure counts to Prometheus (ch. 30).
+Set `result_expires`, or Redis becomes a slow memory leak. Configure a dead-letter queue so that poison
+messages do not loop forever. For SSE and WebSocket, remember that each open connection pins an async
+slot in a Uvicorn worker, so capacity-plan concurrent streams and put an idle timeout on WebSockets.
+
+**Architecture.** The Python ecosystem pushes you to a broker earlier than Java's thread-pool culture
+does, and you should embrace that. Once you have Celery and a broker, you have the substrate for
+event-driven architecture, so resist reinventing it with ad-hoc `asyncio.create_task` (ch. 21) loops
+that die on restart. But do not over-rotate, because not every "later" needs Celery. Use
+`BackgroundTasks` for best-effort side effects, Celery for durable and retriable work, and Kafka for
+events that fan out. The three-tier decision among in-process, task queue, and event log is the
+architecture.
+
+**Applied to ML and LLM systems.** A multi-step LLM extraction (chunk, retrieve, extract, validate) is
+the textbook "do not block the request" job: it is slow and also fails transiently from rate limits,
+timeouts, and an overloaded model. Wrap the pipeline in a Celery task with `autoretry_for` on the
+provider's transient errors plus backoff and jitter, return a `job_id` for the client to poll, and key
+the `task_id` on the `doc_id` so that a re-submit collapses instead of paying for the extraction twice.
+
+```python
+# tasks.py — Python 3.12+, Celery 5.x
+from celery import shared_task
+from anthropic import APITimeoutError, RateLimitError, APIStatusError  # transient LLM failures
+
