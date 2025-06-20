@@ -76,3 +76,80 @@ def list_items(page: Pagination):
 
 Because a dependency's own parameters are parsed by FastAPI too, `pagination` pulls `skip` and `limit`
 straight from the query string, and the validation, defaults, and OpenAPI documentation follow
+automatically.
+
+**Classes as dependencies.** A class is a callable, since calling it runs `__init__`, so `Depends(Repo)`
+constructs one. This is the closest analogue to a Spring `@Repository`:
+
+```python
+class CommonQuery:
+    def __init__(self, q: str | None = None, page: Pagination = ...):
+        self.q = q
+        self.page = page
+
+# Annotated[CommonQuery, Depends(CommonQuery)] -> the class is both the type and the provider.
+CommonDep = Annotated[CommonQuery, Depends(CommonQuery)]
+```
+
+**Sub-dependencies** are dependencies that depend on other dependencies. FastAPI resolves the whole
+tree and caches each node per request, so calling the same dependency in three places runs it once:
+
+```python
+def get_settings() -> "Settings": ...            # leaf
+def get_db(s: Annotated["Settings", Depends(get_settings)]): ...   # needs settings
+def get_user(db: Annotated["Session", Depends(get_db)]): ...       # needs db
+# get_settings runs ONCE for a request even though both get_db and a handler ask for it.
+```
+
+**`yield` dependencies** provide setup and teardown, the FastAPI idiom for a request-scoped resource
+(ch.18). Code before `yield` is setup, and the `finally` block runs after the response is sent:
+
+```python
+from collections.abc import Iterator
+from sqlalchemy.orm import Session, sessionmaker
+
+SessionLocal = sessionmaker(...)  # configured at import / lifespan
+
+def get_session() -> Iterator[Session]:
+    db = SessionLocal()
+    try:
+        yield db                 # <- injected value
+    finally:
+        db.close()               # <- teardown, guaranteed, even on exception
+
+SessionDep = Annotated[Session, Depends(get_session)]
+```
+
+**Dependencies that only run for side effects**, such as an auth gate or a rate limit, attach at the
+decorator or router level and inject no value:
+
+```python
+def verify_api_key(x_key: Annotated[str, Header()]) -> None:
+    if x_key != "expected":
+        raise HTTPException(401, "bad key")
+
+@app.get("/admin", dependencies=[Depends(verify_api_key)])   # runs; result discarded
+def admin(): ...
+```
+
+---
+
+## In practice
+
+Consider an LLM inference microservice. A handler needs the current user for authentication, an LLM
+client, a repository backed by a request-scoped database session, and the settings. All four are wired
+through `Depends`, with `yield` for the session and a singleton LLM client built once.
+
+```python
+# settings.py
+from functools import lru_cache
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env")
+    llm_base_url: str = "http://vllm:8000/v1"
+    llm_api_key: str = "dev"
+    database_url: str = "postgresql+psycopg://app:app@db/app"
+
+@lru_cache  # built once per process -> this is how you get a "singleton bean"
+def get_settings() -> Settings:
