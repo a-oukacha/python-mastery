@@ -142,3 +142,76 @@ improvement for I/O.
 ```python
 from threading import Thread, Lock
 
+counter = 0
+def increment():
+    global counter
+    for _ in range(1_000_000):
+        counter += 1            # NOT atomic: LOAD_FAST, +1, STORE_FAST — preemptible mid-way
+
+ts = [Thread(target=increment) for _ in range(4)]
+for t in ts: t.start()
+for t in ts: t.join()
+print(counter)        # expected 4_000_000 — you'll get LESS, and a different number each run
+
+# Fix — exactly like Java's synchronized:
+counter = 0
+lock = Lock()
+def safe_increment():
+    global counter
+    for _ in range(1_000_000):
+        with lock:              # the GIL did NOT save you; you still lock
+            counter += 1
+```
+
+### 5. Seeing the GIL switch interval
+
+```python
+import sys
+print(sys.getswitchinterval())   # 0.005 — Python forces a GIL hand-off every ~5ms by default
+# sys.setswitchinterval(0.001)   # tune at your peril; rarely the right fix
+```
+
+---
+
+## In practice: an ML feature-extraction batch
+
+Suppose you are preprocessing a large dataset for training: read records, tokenize text, compute
+features. The two phases have opposite profiles, and choosing the wrong tool for each is a classic
+Java-developer mistake (ch. 31).
+
+```python
+import re, time
+from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
+
+DOCS = ["the quick brown fox " * 400 for _ in range(2000)]   # 2000 fat docs
+
+def extract_features(doc: str) -> dict:
+    """CPU-bound: pure-Python tokenize + count. No I/O, no C extension."""
+    tokens = re.findall(r"\w+", doc.lower())
+    counts: dict[str, int] = {}
+    for tok in tokens:
+        counts[tok] = counts.get(tok, 0) + 1
+    return {"n_tokens": len(tokens), "vocab": len(counts)}
+
+def bench(executor_cls, workers):
+    t0 = time.perf_counter()
+    with executor_cls(max_workers=workers) as pool:
+        list(pool.map(extract_features, DOCS, chunksize=50))
+    return time.perf_counter() - t0
+
+if __name__ == "__main__":
+    print(f"ThreadPool  x8: {bench(ThreadPoolExecutor, 8):.2f}s")   # ~ same as 1 thread (GIL-bound)
+    print(f"ProcessPool x8: {bench(ProcessPoolExecutor, 8):.2f}s")  # ~Nx faster — real cores
+```
+
+In the CPU phase, `ThreadPoolExecutor` gives no speed improvement, because the tokenizer is pure
+Python and holds the GIL, while `ProcessPoolExecutor` scales with cores. Note `chunksize=50`: it
+batches many documents per IPC round-trip so that pickling overhead does not dominate.
+
+Now the I/O phase of the same pipeline, which fetches raw documents from an object store or API:
+
+```python
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+def fetch_doc(doc_id: int) -> str:
