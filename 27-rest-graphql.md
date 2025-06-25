@@ -166,3 +166,87 @@ async def validation_problem(request, exc: RequestValidationError):
     return JSONResponse(body, status_code=422, media_type="application/problem+json")
 ```
 
+This is one contract across every error path, machine-parseable, the same value Zalando's `Problem`
+gives a Spring service. The `type` URI is the stable key clients branch on, `title` is human-readable,
+and `detail` and `instance` are per-occurrence.
+
+### Idempotency for unsafe writes
+
+```python
+_IDEMPOTENCY: dict[str, UUID] = {}        # key → created resource id (back this with Redis + TTL in prod)
+
+@router.post("/idempotent", status_code=201)
+def create_idempotent(body: CaseIn, response: Response,
+                      idempotency_key: str | None = None) -> Case:
+    if idempotency_key and (existing := _IDEMPOTENCY.get(idempotency_key)):
+        response.status_code = 200                      # replay: same result, not a duplicate
+        return _DB[existing]
+    case = Case(id=uuid4(), status="open",
+                created_at=datetime.now(timezone.utc), **body.model_dump())
+    _DB[case.id] = case
+    if idempotency_key:
+        _IDEMPOTENCY[idempotency_key] = case.id
+    return case
+```
+
+`GET`, `PUT`, and `DELETE` are idempotent by HTTP semantics, but `POST` is not, so clients send an
+`Idempotency-Key` header and you deduplicate on it. This is essential behind a retrying gateway or a
+message consumer (ch26).
+
+### GraphQL with Strawberry: code-first, types to schema
+
+```python
+import strawberry
+from strawberry.fastapi import GraphQLRouter
+
+@strawberry.type                          # decorated class → GraphQL type, from annotations
+class CaseNode:
+    id: strawberry.ID
+    title: str
+    priority: int
+    status: str
+
+@strawberry.type
+class Query:
+    @strawberry.field                     # method → resolver; return type → schema field type
+    def case(self, info: strawberry.Info, id: strawberry.ID) -> CaseNode | None:
+        c = _DB.get(UUID(id))
+        return CaseNode(id=str(c.id), title=c.title, priority=c.priority, status=c.status) if c else None
+
+    @strawberry.field
+    def cases(self, limit: int = 20) -> list[CaseNode]:
+        return [CaseNode(id=str(c.id), title=c.title, priority=c.priority, status=c.status)
+                for c in list(_DB.values())[:limit]]
+
+schema = strawberry.Schema(query=Query)   # introspectable, single source of truth
+graphql_app = GraphQLRouter(schema)
+app.include_router(graphql_app, prefix="/graphql")   # one endpoint, mounted in the same FastAPI app
+```
+
+The schema is derived from your Python types, the inverse of Spring's `.graphqls`-first DGS flow. The
+client sends one query selecting exactly the fields it wants, with no over-fetching and no
+under-fetching.
+
+## In practice
+
+A case-management microservice owns `cases` and their `documents`. The web and back-office clients are
+satisfied with REST, which is predictable, cacheable, and easy to debug with `curl`. Then a new
+knowledge-graph dashboard arrives that, for one screen, needs a case, its documents, each document's
+extracted entities, and the related cases each entity links to, a four-level graph traversal. Over REST
+that is a waterfall of calls or a bespoke `/cases/{id}/full` endpoint that over-fetches for everyone
+else. This is where GraphQL fits: expose a read view of the same domain and let the client shape the
+query.
+
+The catch is N+1: resolving 50 documents and then each one's entities fires 1 + 50 queries. DataLoader
+batches the per-request `load(id)` calls into one backend call.
+
+```python
+import strawberry
+from strawberry.dataloader import DataLoader
+from strawberry.fastapi import GraphQLRouter
+from fastapi import FastAPI
+
+# --- pretend data access (ch26): one batched fetch keyed by case id ---
+async def batch_documents(case_ids: list[str]) -> list[list["DocumentNode"]]:
+    # ONE query: SELECT ... WHERE case_id IN (...), then group by key, preserve order
+    by_case: dict[str, list[DocumentNode]] = {cid: [] for cid in case_ids}
