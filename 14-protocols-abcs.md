@@ -72,3 +72,77 @@ class Tombola(abc.ABC):                     # an "abstract base class" ≈ Java 
         while True:
             try: items.append(self.pick())
             except LookupError: break
+        self.load(items)
+        return tuple(items)
+
+class BingoCage(Tombola):                     # nominal subclassing
+    def __init__(self, items): self._items = list(items)
+    def load(self, items): self._items.extend(items)
+    def pick(self):
+        if not self._items: raise LookupError("empty")
+        return self._items.pop()
+
+cage = BingoCage([1, 2, 3])
+print(cage.loaded())              # True — inherited concrete method
+
+# Enforcement happens at INSTANTIATION, not at call:
+class Broken(Tombola):
+    def load(self, items): ...    # forgot pick()
+# Broken()  -> TypeError: Can't instantiate abstract class Broken with abstract method pick
+```
+
+ABCs also support virtual subclasses: register an unrelated class as conforming, so `isinstance` passes without inheritance. This is the goose-typing escape hatch for code you do not own:
+
+```python
+@Tombola.register          # decorator form
+class TumblingDrum:
+    def load(self, items): ...
+    def pick(self): ...
+
+print(issubclass(TumblingDrum, Tombola))   # True (virtual)
+print(isinstance(TumblingDrum(), Tombola)) # True
+# NOTE: register() does NOT check the methods exist — it's your promise.
+```
+
+### 3. Static duck typing: `typing.Protocol`
+
+```python
+from typing import Protocol, runtime_checkable
+
+class SupportsClose(Protocol):
+    def close(self) -> None: ...          # body is `...` — it's a shape, not an impl
+
+def shutdown(resource: SupportsClose) -> None:
+    resource.close()
+
+class DbConn:                              # NO base class. Does not import SupportsClose.
+    def close(self) -> None: print("connection closed")
+
+shutdown(DbConn())                         # mypy: ✓  runtime: ✓
+```
+
+`DbConn` satisfies `SupportsClose` purely because it has a `close()` with a matching signature. The type checker discovers this; there is no `implements`. This is structural subtyping, as in Go's interfaces and TypeScript's structural types. To allow `isinstance` at runtime, add the decorator:
+
+```python
+@runtime_checkable
+class SupportsClose(Protocol):
+    def close(self) -> None: ...
+
+print(isinstance(DbConn(), SupportsClose))   # True — but ONLY checks the name `close` exists,
+                                             # NOT the signature. Static checking is the real guard.
+```
+
+### 4. Nominal: subclassing (covered fully in ch15)
+
+```python
+class JsonLogger:
+    def log(self, msg: str) -> None: print(f'{{"msg": "{msg}"}}')
+
+class AuditLogger(JsonLogger):             # real inheritance: IS-A, shares impl + identity
+    def log(self, msg: str) -> None:
+        super().log(f"AUDIT: {msg}")       # Java's `super` — the nominal default
+```
+
+**Senior developer.** The standard library provides ready-made interfaces in `collections.abc`, including `Iterable`, `Sized`, `Container`, `Sequence`, and `Mapping`. Type a parameter as `Iterable[str]` instead of `list[str]` and you accept generators, sets, and tuples. This is the Python equivalent of typing a Java parameter as `Iterable<String>` rather than `ArrayList<String>`: the same instinct, with broader reach.
+
+---
