@@ -74,3 +74,78 @@ That is the entire class, and look what the data model gives you back:
 ```python
 log = MessageLog([
     Message("system", "You are a helpful assistant."),
+    Message("user", "What is the capital of France?"),
+    Message("assistant", "Paris."),
+    Message("user", "And of Japan?"),
+])
+
+len(log)            # 4              -> __len__
+log[0]              # Message(role='system', content='You are a helpful assistant.')
+log[-1]             # Message(role='user', content='And of Japan?')   -> negative indexing, free
+log[1:3]            # [Message(role='user', ...), Message(role='assistant', ...)]  -> slicing, free
+
+for msg in log:                     # iteration works via __getitem__ (interpreter calls it 0,1,2…)
+    print(msg.role)
+
+from random import choice
+choice(log)         # a random Message -> stdlib works on YOUR type, zero extra code
+```
+
+`for` works even though we never wrote `__iter__`: when an object has no `__iter__`, the interpreter
+falls back to calling `__getitem__` with `0, 1, 2, ...` until `IndexError`. Slicing works because
+`self._messages[position]` receives a `slice` object and the underlying list handles it. This is
+composition combined with the data model: delegate to a `list` and inherit a sequence's entire
+behavior.
+
+### `__repr__` versus `__str__` (the two faces of `toString`)
+
+Java has one `toString`. Python splits the job in two, and getting this right distinguishes
+experienced developers.
+
+```python
+class MessageLog:
+    def __init__(self, messages=None, model="claude-opus-4"):
+        self._messages = list(messages or [])
+        self.model = model
+
+    def __len__(self):
+        return len(self._messages)
+
+    def __getitem__(self, position):
+        return self._messages[position]
+
+    def __repr__(self):
+        # For developers/debuggers/logs. Unambiguous; ideally looks like source code.
+        return f"MessageLog({self._messages!r}, model={self.model!r})"
+
+    def __str__(self):
+        # For end users / display. Readable, lossy is fine.
+        return f"<{len(self)} messages on {self.model}>"
+```
+
+```python
+log = MessageLog([Message("user", "hi")])
+repr(log)           # "MessageLog([Message(role='user', content='hi')], model='claude-opus-4')"
+str(log)            # '<1 messages on claude-opus-4>'
+log                 # in the REPL/debugger -> __repr__ is shown
+print(log)          # -> __str__ is used (falls back to __repr__ if __str__ absent)
+```
+
+As a rule of thumb, `__repr__` is for the developer and `__str__` is for the end user. The `!r`
+conversion inside the f-string calls `repr()` on each field, so `'hi'` shows with quotes, preserving
+the distinction between a string and a number. If you implement only one, implement `__repr__`, since
+`__str__` falls back to it, and an object with no `__repr__` prints the unhelpful `<MessageLog object
+at 0x10e1f0>`.
+
+### `__eq__`, `__bool__`, and `__contains__`
+
+```python
+class MessageLog:
+    def __init__(self, messages=None):
+        self._messages = list(messages or [])
+
+    def __len__(self):
+        return len(self._messages)
+
+    def __getitem__(self, position):
+        return self._messages[position]
