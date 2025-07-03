@@ -73,3 +73,78 @@ def first(xs: Sequence[str]) -> str:         # Sequence: indexable + len, read-o
 # --- 4. Generics — PEP 695 syntax (3.12). No TypeVar import needed. ---
 def first_of[T](xs: list[T]) -> T:           # like Java <T> T first(List<T>)
     return xs[0]
+
+reveal_type(first_of([1, 2, 3]))             # mypy: Revealed type is "builtins.int"
+
+class Box[T]:                                 # like class Box<T>
+    def __init__(self, content: T) -> None:
+        self.content = content
+
+Box(1)            # inferred Box[int]
+Box[str]("hi")    # explicit
+# Box[int]("oops")  # mypy error: incompatible type "str"; expected "int"
+
+def clamp[T: float](x: T, lo: T, hi: T) -> T:    # BOUNDED: T must be a subtype of float
+    return min(max(x, lo), hi)                   # like <T extends Number> in Java
+
+def max_of[T: (int, str)](xs: list[T]) -> T:     # CONSTRAINED: T is int OR str, nothing else
+    return max(xs)
+```
+
+```python
+# --- 5. Protocol — structural typing (full story in ch14). Duck typing, statically. ---
+from typing import Protocol
+
+class SupportsClose(Protocol):
+    def close(self) -> None: ...
+
+def shutdown(resource: SupportsClose) -> None:
+    resource.close()
+
+class DbConn:                                 # NOTE: does not `implements` anything
+    def close(self) -> None: print("closed")
+
+shutdown(DbConn())   # OK — it has close(), so it structurally IS a SupportsClose.
+# This is the Go-interface / duck-typing model: fit the shape, no declaration needed.
+```
+
+```python
+# --- 6. The precision tools: Literal, Final, Annotated, TypedDict, NewType ---
+from typing import Literal, Final, Annotated, TypedDict, NewType
+
+Mode = Literal["sync", "async"]              # only these exact values type-check
+def run(mode: Mode) -> None: ...
+# run("turbo")  # mypy error: not a valid Mode
+
+MAX_RETRIES: Final = 3                        # reassigning later = mypy error (≈ Java final)
+
+UserId = NewType("UserId", str)              # a distinct type that IS a str at runtime
+def load(uid: UserId) -> None: ...
+# load("raw")           # mypy error: str is not UserId — stops mixing up id strings
+load(UserId("u_42"))    # OK
+
+class TokenUsage(TypedDict):                  # a dict with a typed, fixed shape
+    prompt_tokens: int
+    completion_tokens: int
+u: TokenUsage = {"prompt_tokens": 12, "completion_tokens": 8}  # checked keys/types
+
+PositiveInt = Annotated[int, "must be > 0"]  # int + metadata; tools (Pydantic, ch13) read it
+```
+
+```python
+# --- 7. Any vs object, and cast() — the two ways to talk to the checker ---
+from typing import Any, cast
+
+def loose(x: Any) -> None:
+    x.anything().you.want()      # mypy: silent. Any DISABLES checking.
+
+def strict(x: object) -> None:
+    # x.upper()                  # mypy ERROR: object has no attribute upper
+    if isinstance(x, str):       # narrow it first
+        x.upper()                # OK here
+
+raw: object = ["a", "b"]
+names = cast(list[str], raw)     # checker now believes list[str]. NO runtime check.
+# cast is a promise to mypy, not a conversion. Lie and it'll bite you at runtime.
+```
+
