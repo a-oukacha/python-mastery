@@ -126,3 +126,67 @@ async def stream_tokens(prompt: str):        # async generator → async iterato
 
 async def main() -> None:
     async with asyncio.timeout(5):           # async context manager
+        async for tok in stream_tokens("hi"):  # async iteration
+            print(tok, end="", flush=True)
+```
+
+Anything that does I/O on enter or exit (a pooled HTTP client, a database transaction) is an async context manager (`async with`); anything that produces items via I/O over time (an SSE or token stream) is an async iterator (`async for`). Async generators are the streaming primitive behind LLM token streaming.
+
+## In practice
+
+An async LLM inference gateway fans out concurrent calls with `TaskGroup`, bounds concurrency with a `Semaphore`, enforces per-call timeouts, and streams. This is the central pattern behind an inference gateway: you receive a batch of prompts and must call an upstream model many times concurrently without either opening 5,000 connections at once or letting one hung call stall the batch.
+
+```python
+import asyncio
+from dataclasses import dataclass
+
+@dataclass(frozen=True, slots=True)
+class Completion:
+    prompt: str
+    text: str
+
+class LLMGateway:
+    def __init__(self, *, max_concurrency: int = 20, per_call_timeout: float = 30.0) -> None:
+        # ❶ Semaphore caps *in-flight* upstream calls — protects the model server,
+        #    respects rate limits, bounds memory. Like a bulkhead in Spring Cloud.
+        self._sem = asyncio.Semaphore(max_concurrency)
+        self._timeout = per_call_timeout
+
+    async def _complete_one(self, client, prompt: str) -> Completion:
+        async with self._sem:                          # ❷ acquire a slot (waits if full)
+            async with asyncio.timeout(self._timeout): # ❸ per-call deadline
+                resp = await client.post(
+                    "/v1/completions", json={"prompt": prompt},
+                )
+                resp.raise_for_status()
+                return Completion(prompt, resp.json()["text"])
+
+    async def complete_batch(self, client, prompts: list[str]) -> list[Completion]:
+        async with asyncio.TaskGroup() as tg:          # ❹ structured fan-out
+            tasks = [tg.create_task(self._complete_one(client, p)) for p in prompts]
+        return [t.result() for t in tasks]             # all succeeded if we reach here
+```
+
+The `Semaphore` is the throttle: there are 5,000 prompts, but only `max_concurrency` calls hit the upstream at any instant, and the rest queue inside `_complete_one` at `async with self._sem`. This is the most important production setting; without it, fan-out becomes a self-inflicted denial of service against your model server. `async with self._sem` acquires and releases the slot automatically. Each call gets its own deadline, so a hung upstream is cancelled rather than allowed to hold a slot indefinitely. `TaskGroup` provides structured concurrency: if one prompt's call fails hard, siblings are cancelled and the caller gets an `ExceptionGroup` instead of partial results and leaked tasks.
+
+A fail-soft variant, which avoids sinking the whole batch for one bad prompt, uses `gather` with `return_exceptions=True` and partitions the results:
+
+```python
+    async def complete_batch_soft(self, client, prompts: list[str]):
+        results = await asyncio.gather(
+            *(self._complete_one(client, p) for p in prompts),
+            return_exceptions=True,                    # ❺ exceptions become values
+        )
+        ok = [r for r in results if isinstance(r, Completion)]
+        failed = [(p, r) for p, r in zip(prompts, results) if isinstance(r, Exception)]
+        return ok, failed
+```
+
+Streaming a single completion to the client (the SSE path of a chat endpoint, ch24):
+
+```python
+    async def stream(self, client, prompt: str):
+        async with self._sem, asyncio.timeout(self._timeout):
+            async with client.stream("POST", "/v1/stream", json={"prompt": prompt}) as resp:
+                async for line in resp.aiter_lines():  # async generator yields chunks
+                    if line.startswith("data: "):
