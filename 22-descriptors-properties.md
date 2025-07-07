@@ -228,3 +228,80 @@ class NonOver:
 class M:
     over = Over()
     non_over = NonOver()
+
+m = M()
+m.__dict__["over"] = "instance"      # try to shadow
+m.__dict__["non_over"] = "instance"
+print(m.over)        # 'descriptor' — data descriptor wins over instance dict
+print(m.non_over)    # 'instance'   — non-data loses to instance dict
+```
+
+This is why methods can be overridden by an instance attribute but a `@property` cannot, and why `cached_property` works: it is a non-data descriptor that computes once, after which the result lands in `__dict__` and shadows it on every subsequent access.
+
+---
+
+## In practice
+
+A microservice domain model for an order-management service uses reusable validators as descriptors alongside a computed `@property`, mirroring how the persistence layer (the ORM) would intercept the same fields.
+
+```python
+import abc
+
+class Validated(abc.ABC):
+    def __set_name__(self, owner, name): self.storage_name = name
+    def __set__(self, instance, value):
+        instance.__dict__[self.storage_name] = self.validate(self.storage_name, value)
+    def __get__(self, instance, owner):
+        return self if instance is None else instance.__dict__[self.storage_name]
+    @abc.abstractmethod
+    def validate(self, name, value): ...
+
+class NonBlank(Validated):
+    def validate(self, name, value):
+        v = value.strip()
+        if not v:
+            raise ValueError(f"{name} cannot be blank")
+        return v
+
+class Quantity(Validated):
+    def validate(self, name, value):
+        if value <= 0:
+            raise ValueError(f"{name} must be > 0")
+        return value
+
+class Currency(Validated):
+    ALLOWED = {"EUR", "USD", "GBP"}
+    def validate(self, name, value):
+        v = value.upper()
+        if v not in self.ALLOWED:
+            raise ValueError(f"{name} must be one of {sorted(self.ALLOWED)}")
+        return v
+
+
+class OrderLine:
+    sku = NonBlank()
+    quantity = Quantity()
+    unit_price = Quantity()
+    currency = Currency()
+
+    def __init__(self, sku, quantity, unit_price, currency):
+        self.sku = sku
+        self.quantity = quantity
+        self.unit_price = unit_price
+        self.currency = currency
+
+    @property                       # computed field — uniform access; not stored
+    def line_total(self) -> float:
+        return round(self.quantity * self.unit_price, 2)
+
+
+line = OrderLine(sku="BOOK-42", quantity=3, unit_price=12.5, currency="eur")
+print(line.line_total, line.currency)   # 37.5 EUR  (currency normalized on set)
+# OrderLine("X", 0, 5, "EUR")           # ValueError: quantity must be > 0
+```
+
+The validators form an anti-corruption layer at the field level, the same DDD boundary you would enforce in a Java domain model, but declarative and reusable. When this model later becomes a SQLAlchemy or Pydantic model (ch. 13), those frameworks install their own descriptors on the same attribute names; you have been writing the framework's mechanism by hand.
+
+**Senior developer.** Descriptors only work as class attributes. Assign `Quantity()` in a class body, never in `__init__`. Put `__set__`-based validation in a descriptor when the rule repeats across fields or classes; reach for a one-off `@property` when it applies to a single field.
+
+---
