@@ -138,3 +138,74 @@ print(add_item.__defaults__)          # (['a', 'b'],) — the ghost lives on the
 The `=None` sentinel fix (idiomatic, mandatory):
 
 ```python
+def add_item(item, bucket=None):
+    if bucket is None:               # is None, not == None
+        bucket = []                  # fresh list per call
+    bucket.append(item)
+    return bucket
+```
+
+The same applies to `{}`, `set()`, `dict()`, dataclass instances, and Pydantic models, in short to
+anything mutable. For dataclasses the fix has a name: `field(default_factory=list)` (ch13).
+
+### `del`, reference counting, and the cyclic GC
+
+```python
+import weakref
+
+a = [1, 2]
+b = a
+del a            # del removes the LABEL a, not the object — b still holds it
+print(b)         # [1, 2]
+
+s = {1, 2, 3}
+ender = weakref.finalize(s, lambda: print("...gone"))  # weakref doesn't keep s alive
+del s            # last strong reference dropped → refcount hits 0 → object freed NOW → prints "...gone"
+```
+
+CPython's primary GC is reference counting: every object tracks how many references point at it,
+and the instant that count reaches zero the object is destroyed immediately and deterministically. A
+secondary generational cyclic collector runs periodically to catch reference cycles
+(`a` points to `b`, which points back to `a`) that refcounting alone can never reclaim. `__del__` is a finalizer
+hook, not a destructor you call, and it fires at an unpredictable time (or not at all on
+interpreter exit), so never rely on it for resource release; use `with` and context managers (ch10).
+
+### Small-int and string interning surprises
+
+```python
+a = 256; b = 256
+print(a is b)        # True  — CPython pre-caches ints in [-5, 256]
+a = 257; b = 257
+print(a is b)        # False — outside the cache, distinct objects (REPL; may differ in a script)
+x = "hello"; y = "hello"
+print(x is y)        # True  — identifier-like literals are interned
+print("a"*20 is "a"*20)  # False — runtime-built strings usually aren't
+```
+
+This is why `is` for value comparison is dangerous: `if count is 256` happens to work, while
+`if count is 257` silently does not. Never depend on interning. Always use `==` for values.
+
+---
+
+## In practice: an ML feature-accumulator that corrupts batches
+
+A feature-engineering stage in an ML pipeline accumulates extracted features per batch. A Java developer
+writes the convenient default and ships it:
+
+```python
+# 🚩 BROKEN — the default list is shared across EVERY call
+def build_features(row: dict, acc: list[float] = []) -> list[float]:
+    acc.append(row["price"])
+    acc.append(row["qty"] * row["price"])
+    return acc
+
+batch_1 = [{"price": 10.0, "qty": 2}, {"price": 5.0, "qty": 1}]
+batch_2 = [{"price": 99.0, "qty": 3}]
+
+feats_1 = [build_features(r) for r in batch_1]   # each call appends to the SAME acc
+feats_2 = [build_features(r) for r in batch_2]
+print(feats_1[-1])   # [10.0, 20.0, 5.0, 5.0]      ← batch 1 already contaminated
+print(feats_2[-1])   # [10.0, 20.0, 5.0, 5.0, 99.0, 297.0]  ← batch 2 inherits batch 1's features!
+```
+
+Every row's features leak into the next, and `feats_2` contains `feats_1`'s data. Locally, with one
