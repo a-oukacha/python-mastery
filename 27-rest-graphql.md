@@ -250,3 +250,87 @@ from fastapi import FastAPI
 async def batch_documents(case_ids: list[str]) -> list[list["DocumentNode"]]:
     # ONE query: SELECT ... WHERE case_id IN (...), then group by key, preserve order
     by_case: dict[str, list[DocumentNode]] = {cid: [] for cid in case_ids}
+    for d in _DOC_ROWS:                                  # stand-in for a single IN-query
+        if d["case_id"] in by_case:
+            by_case[d["case_id"]].append(
+                DocumentNode(id=d["id"], name=d["name"], case_id=d["case_id"]))
+    return [by_case[cid] for cid in case_ids]            # MUST return one list per input key, in order
+
+@strawberry.type
+class DocumentNode:
+    id: strawberry.ID
+    name: str
+    case_id: strawberry.Private[str]                     # internal, not exposed in the schema
+
+@strawberry.type
+class CaseNode:
+    id: strawberry.ID
+    title: str
+
+    @strawberry.field                                    # nested resolver — the N+1 hot spot
+    async def documents(self, info: strawberry.Info) -> list[DocumentNode]:
+        return await info.context["documents"].load(self.id)   # batched, request-scoped
+
+@strawberry.type
+class Query:
+    @strawberry.field
+    def cases(self) -> list[CaseNode]:
+        return [CaseNode(id=str(c.id), title=c.title) for c in _DB.values()]
+
+# DataLoader created PER REQUEST in context_getter → cache scoped to one request, no cross-request leak
+async def get_context() -> dict:
+    return {"documents": DataLoader(load_fn=batch_documents)}
+
+schema = strawberry.Schema(query=Query)
+graphql_app = GraphQLRouter(schema, context_getter=get_context)   # FastAPI DI for context
+app = FastAPI()
+app.include_router(graphql_app, prefix="/graphql")
+```
+
+```graphql
+# the client fetches exactly the graph it needs, in one round-trip:
+query Dashboard {
+  cases { id title documents { id name } }
+}
+```
+
+Without the loader, `documents` runs once per case (N+1). With it, every `load(case_id)` issued while
+resolving the `cases` list is coalesced into a single `batch_documents` call. Note the contract: the
+batch function returns one result list per input key, in the same order. Get that wrong and the results
+silently misalign. REST keeps serving the simple CRUD and cacheable reads while GraphQL serves the one
+graph-shaped screen. The same domain has two contracts, chosen per consumer.
+
+## Tiered notes
+
+**Senior developer.** In FastAPI the return type annotation is the response contract: annotate
+`-> Case` and FastAPI validates against it, serializes to it, and documents it. Do not return raw
+dicts, because you lose the schema and the OpenAPI entry. Use distinct `CaseIn` (request) and `Case`
+(response) models so that server-owned fields such as `id` and `created_at` cannot be set by clients,
+the Java equivalent of separate request and response DTOs. In Strawberry, `strawberry.Private[...]`
+keeps a field off the schema while still letting resolvers use it.
+
+**Operations and platform.** REST is HTTP-cache-native: `GET` responses cache at the CDN or proxy via
+`ETag` and `Cache-Control`, and gateways rate-limit and route per method and path. GraphQL is one
+`POST` endpoint, opaque to HTTP caches and per-operation gateway policy, so you cache at the resolver
+or field layer with persisted queries or APQ instead. Export the FastAPI OpenAPI at `/openapi.json` and
+Strawberry's schema via introspection or SDL into CI as contract artifacts, then diff them on every PR
+to catch breaking changes (ch14). Cap GraphQL query depth and complexity, since an unbounded nested
+query is a built-in denial-of-service vector.
+
+**Architecture.** Code-first versus contract-first is the core decision. For one team with fast
+iteration where the contract equals the implementation, choose code-first (FastAPI and Strawberry),
+with the specification emitted and no drift. For multiple teams negotiating an interface before anyone
+codes, or a public API with SLAs, choose contract-first: the specification is the artifact and code
+conforms to it (generate Pydantic from OpenAPI, and use Ariadne or `.graphqls` for GraphQL). REST
+versus GraphQL is not either/or: use REST for cacheable CRUD and external integrators, and GraphQL as a
+read-optimized BFF over the same domain for graph-shaped clients. Do not put GraphQL in front of every
+service reflexively, because you trade HTTP caching and operational simplicity for client flexibility
+you may not need.
+
+**Applied to ML and LLM systems.** An endpoint that calls an LLM is expensive and non-idempotent: the
+same prompt costs money every time and returns different text, so a client retry from a timeout,
+gateway, or queue pays twice for two different answers. Make the `Idempotency-Key` header first-class:
+cache the generation keyed by it and replay on retry, exactly like the `POST` idempotency pattern
+above, but now guarding a billable, non-deterministic call. This is also why these endpoints often
+stream the tokens, though streaming and idempotency are independent, so do both.
+
