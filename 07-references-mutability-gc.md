@@ -209,3 +209,73 @@ print(feats_2[-1])   # [10.0, 20.0, 5.0, 5.0, 99.0, 297.0]  ← batch 2 inherits
 ```
 
 Every row's features leak into the next, and `feats_2` contains `feats_1`'s data. Locally, with one
+warm-up call, it appears fine; the corruption only shows under load when batches interleave. This is
+the "works on my machine" memory bug in its natural habitat.
+
+The fix is the `None` sentinel, giving a fresh accumulator per call and no shared state:
+
+```python
+def build_features(row: dict, acc: list[float] | None = None) -> list[float]:
+    if acc is None:
+        acc = []                       # a new list every invocation
+    acc.append(row["price"])
+    acc.append(row["qty"] * row["price"])
+    return acc
+```
+
+The same lesson applies to defensive copying of a config object handed around the pipeline. A stage that
+stores a caller's mutable list aliases it, so later mutations bleed back into the caller:
+
+```python
+class FeatureStage:
+    def __init__(self, columns: list[str] | None = None) -> None:
+        # copy the incoming list so our internal handling can't mutate the caller's config
+        self.columns = list(columns) if columns is not None else []
+
+shared_cfg = ["price", "qty"]
+stage = FeatureStage(shared_cfg)
+stage.columns.append("discount")   # without the copy, this would also mutate shared_cfg
+print(shared_cfg)                  # ['price', 'qty'] — caller's config intact
+```
+
+If a stage publishes a config dict consumed by multiple downstream stages and one of them mutates it, all
+of them see the change: a distributed-state bug dressed up as a single process.
+
+---
+
+## Tiered notes
+
+**Senior developer.** Internalize that names are labels and objects own the value. When two variables seem
+to share changes, your first move is `print(a is b)` and `id(a), id(b)` to confirm aliasing rather than something stranger.
+Treat `is` as reserved for `None` and sentinels; if you ever write `is` against an `int` or `str`,
+that is a bug even if it passes today. Use `copy.deepcopy` only when you genuinely need independent
+nested state. Most of the time a shallow copy at the boundary plus immutability inside is cheaper
+and clearer.
+
+**Operations and platform.** Memory in a long-lived Python service is dominated by refcounting,
+which is deterministic: objects die the moment their last reference drops, so memory profiles are
+more predictable than the JVM's. The exception is reference cycles, which are reclaimed only by the cyclic
+collector; under tight latency budgets you can tune or pause it with the `gc` module
+(`gc.disable()` and `gc.collect()` around hot paths). The mutable-default bug is a slow memory leak in
+disguise: a module-level shared list that grows every request until the process runs out of memory. Watch RSS over uptime, not
+just per request.
+
+**Architecture.** Call by sharing plus shared mutable defaults means a function's state can
+silently outlive a single call, which is the opposite of the stateless-service model you bring from Spring.
+Prefer immutability at boundaries (frozen dataclasses, tuples, `default_factory`) so that shared state
+is impossible by construction rather than by discipline. The aliasing-versus-copy decision is an
+anti-corruption-layer decision: when you accept a mutable collection across a module or service
+boundary, copy it on the way in to own your state, or document clearly that you mutate it.
+
+**Applied to ML and LLM systems.** A large tensor, KV-cache, or embedding matrix lives exactly as long as any
+reference does, and one stray reference in a list, dict, or closure pins gigabytes of CPU or GPU RAM.
+This is the "trains locally, runs out of memory in production" bug: the per-batch array never dies because something still
+points at it. Scope large arrays as tightly as possible, then use `del` and `gc.collect()` after each batch
+to force the refcount to zero immediately rather than at some indeterminate later moment.
+
+```python
+import gc
+import numpy as np
+
+def run_batch(n: int) -> float:
+    big = np.empty((n, 4096), dtype=np.float32)   # ~1.5 GB at n=100_000 — a stray ref pins all of it
