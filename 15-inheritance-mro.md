@@ -73,3 +73,78 @@ print([c.__name__ for c in Leaf.__mro__])
 # ['Leaf', 'A', 'B', 'Root', 'object']
 ```
 
+The diamond `Leaf(A, B)`, where both extend `Root`, is resolved by C3 into one flat order:
+`Leaf, A, B, Root, object`. `Root` appears once, after both children.
+
+```python
+Leaf().ping()
+# ping in Leaf → ping in A → ping in B → ping in Root
+```
+
+Note the result: inside `A.ping`, `super().ping()` activated `B.ping`, even though `A`
+extends only `Root`. `super()` walks the MRO of the receiver (`Leaf`), not `A`'s own parents.
+That is the central point.
+
+```python
+Leaf().pong()
+# pong in A → pong in B   (B.pong has no super(), so Root.pong NEVER runs)
+```
+
+A non-cooperative method (one that omits `super()`) breaks the chain for every class after it
+in the MRO. This is the most common cause of a base class's logic not running.
+
+### `super()` is dynamic and depends on the final class
+
+```python
+class U:
+    def ping(self):
+        print("ping in U")
+        super().ping()          # U alone: AttributeError — object has no ping
+
+
+class LeafUA(U, A):             # U is unrelated to A/Root
+    def ping(self):
+        print("ping in LeafUA")
+        super().ping()
+
+
+print([c.__name__ for c in LeafUA.__mro__])
+# ['LeafUA', 'U', 'A', 'Root', 'object']
+LeafUA().ping()
+# ping in LeafUA → ping in U → ping in A → ping in Root
+```
+
+`U.ping`'s `super().ping()` has no target on its own, but inside `LeafUA` it cooperatively
+reaches `A.ping`. `U` is a mixin: meant to be combined, its `super()` resolves against whatever
+it is mixed into. Java has no equivalent, because a default method's `super` binds statically
+to its declaring interface.
+
+### C3 fails loudly on inconsistent orderings
+
+```python
+class X: ...
+class Y(X): ...
+try:
+    class Bad(X, Y): ...        # X before Y, but Y subclasses X — contradiction
+except TypeError as e:
+    print(e)  # Cannot create a consistent method resolution order (MRO) for bases X, Y
+```
+
+C3 guarantees a class precedes its parents (monotonicity) and preserves your base order where
+consistent. When it cannot satisfy both, it refuses at class-creation time rather than at
+runtime.
+
+### Mixins must come first
+
+```python
+import collections
+
+class UpperCaseMixin:
+    """Case-insensitive string keys. Pure behavior, no state."""
+    def __setitem__(self, key, item):
+        super().__setitem__(self._fold(key), item)
+
+    def __getitem__(self, key):
+        return super().__getitem__(self._fold(key))
+
+    @staticmethod
