@@ -78,3 +78,82 @@ grid     = [(r, c) for r in range(2) for c in range(3)]   # cartesian / flatMap
 total = sum(p * p for p in prices)                        # no intermediate list (ch17)
 ids   = (line.strip() for line in open("ids.txt"))        # streams a huge file
 ```
+
+```python
+# --- unpacking: *rest, nested, swap, function args ---
+first, *middle, last = [1, 2, 3, 4, 5]    # first=1, middle=[2,3,4], last=5
+a, b = b, a                               # swap, no temp
+records = [("Tokyo", "JP", (35.69, 139.69)), ("Delhi", "IN", (28.61, 77.21))]
+for name, country, (lat, lon) in records: # nested unpacking in the loop header
+    pass
+def f(a, b, c): ...
+args = (1, 2, 3)
+f(*args)                                  # spread, like Java varargs the other way
+```
+
+```python
+# --- slicing: a[start:stop:step], stop is EXCLUSIVE ---
+s = [10, 20, 30, 40, 50, 60]
+s[:2]        # [10, 20]      head
+s[2:]        # [30,40,50,60] tail  -> s[:k] + s[k:] == s, no overlap, no off-by-one
+s[::-1]      # reversed copy
+s[::2]       # every other item
+# named slices read like spreadsheet ranges:
+DESCRIPTION = slice(6, 40)
+row = "1909 Pimoroni PiBrella                      $17.50"
+row[DESCRIPTION]                          # avoids magic numbers scattered in code
+```
+
+End-exclusive indexing, combined with zero-based indexing, gives three clean properties:
+`len(a[:k]) == k`; `len(a[i:j]) == j - i`; and `a[:k] + a[k:] == a` splits with no overlap and no
+off-by-one error. Java's `subList(from, to)` follows the same convention.
+
+```python
+# --- + and * build new sequences; the lists-of-lists trap ---
+[1, 2] + [3, 4]      # [1, 2, 3, 4]   new list
+[0] * 5              # [0, 0, 0, 0, 0]
+
+# TRAP: * copies the REFERENCE, not the object
+board = [["_"] * 3] * 3        # three references to the SAME inner list
+board[0][0] = "X"
+# board == [["X","_","_"], ["X","_","_"], ["X","_","_"]]  <- all rows mutated!
+board = [["_"] * 3 for _ in range(3)]   # FIX: comprehension builds a fresh row each time
+```
+
+```python
+# --- list.sort (in place, returns None) vs sorted (new list, takes any iterable) ---
+data = [("svc-b", 3), ("svc-a", 3), ("svc-c", 1)]
+data.sort(key=lambda r: (r[1], r[0]))     # multi-field: by count asc, then name
+ranked = sorted(data, key=lambda r: r[1], reverse=True)   # copy, descending
+# data.sort() returns None -> `x = mylist.sort()` is the #1 Java-dev bug here
+```
+
+```python
+# --- when a list is NOT the answer ---
+from array import array
+import collections
+
+vec   = array("d", (0.0 for _ in range(1_000_000)))   # 8 bytes/item, no boxing
+queue = collections.deque(maxlen=1000)                # O(1) both ends; bounded ring buffer
+queue.append(1); queue.appendleft(0); queue.popleft() # cheap head ops a list can't do
+```
+
+---
+
+## In practice: feature vectors in an ML pipeline
+
+Suppose you are building the batching layer of an inference service. Each request carries a feature
+vector; you accumulate them into a batch and hand the batch to the model. The Java instinct is to
+reach for a list of features, but the layout decision here is the difference between a service that
+fits in its pod and one that runs out of memory under load.
+
+```python
+import sys
+from array import array
+import numpy as np
+
+DIM = 768  # embedding dimension
+
+# ❌ Naive: a Python list of floats. Each float is a boxed PyObject.
+vec_list = [0.1 * i for i in range(DIM)]
+print(sys.getsizeof(vec_list))                 # ~6–7 KB JUST for the pointer array...
