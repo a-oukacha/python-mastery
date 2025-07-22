@@ -137,3 +137,72 @@ flush()                                     # invoke like any function
 The lesson generalizes. Any API that asks you to implement a one-method interface with a generic name (`execute`, `run`, `handle`, `do_it`) is a function in disguise. Every Python callable already implements exactly one method, `__call__`.
 
 ### Template Method: pass the variable steps in
+
+Java's Template Method fixes the skeleton in a base class and leaves `abstract` holes for subclasses. In Python, pass the holes as functions:
+
+```python
+def run_pipeline(text: str, *, normalize, tokenize, embed):
+    cleaned = normalize(text)               # the "abstract steps" are just parameters
+    tokens = tokenize(cleaned)
+    return embed(tokens)
+
+# swap any step without subclassing:
+vec = run_pipeline("Héllo  WORLD",
+                   normalize=str.lower,
+                   tokenize=str.split,
+                   embed=lambda toks: [len(t) for t in toks])
+```
+
+### Visitor to `singledispatch`: open, type-driven polymorphism
+
+`functools.singledispatch` turns a plain function into a generic function that dispatches on its first argument's runtime type. New types can be registered from other modules, so it is open for extension without touching the original:
+
+```python
+from functools import singledispatch
+from numbers import Integral
+
+@singledispatch
+def render(obj: object) -> str:             # the fallback / base case
+    return f"<span>{obj!r}</span>"
+
+@render.register
+def _(text: str) -> str:                    # name is irrelevant; dispatch is by type hint
+    return f"<p>{text}</p>"
+
+@render.register
+def _(items: list) -> str:
+    return "<ul>" + "".join(f"<li>{render(i)}</li>" for i in items) + "</ul>"
+
+@render.register
+def _(n: Integral) -> str:
+    return f"<b>{n}</b>"
+
+print(render(["a", 7, ["nested"]]))         # dispatches per element
+```
+
+This achieves the Visitor pattern's intent, type-driven behavior, without `accept`/`visit` double dispatch and without modifying the visited classes.
+
+## In practice: a model router as Strategy plus a pipeline-step registry
+
+Consider an LLM inference gateway. Requests route to one of several backend models by a policy, such as cheapest, lowest-latency, or highest-quality (LLM Architecture Patterns [ch12. Routing, Caching and Gateways](../../llm-architecture-patterns-home/patterns/12-routing-caching-gateways.md)). In Java this is a `RoutingStrategy` interface, three `@Component` beans, and a `Map<String, RoutingStrategy>` autowired by qualifier. In Python it is a function per policy and a dict.
+
+```python
+from dataclasses import dataclass
+from typing import Callable
+
+@dataclass(frozen=True)
+class Model:
+    name: str
+    cost_per_1k: float      # USD per 1k output tokens
+    p50_latency_ms: int
+    quality: float          # 0–1, e.g. an eval score
+
+@dataclass(frozen=True)
+class Request:
+    prompt: str
+    max_tokens: int
+    candidates: tuple[Model, ...]
+
+# --- routing policies are functions: Callable[[Request], Model] ---
+RoutingPolicy = Callable[[Request], Model]
+ROUTES: dict[str, RoutingPolicy] = {}
