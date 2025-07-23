@@ -68,3 +68,73 @@ class Vector:
 
     def __repr__(self):
         return f"Vector({list(self._c)!r})"
+
+    # --- sequence protocol: len + indexing + slicing -------------------
+    def __len__(self):
+        return len(self._c)
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):            # x[i:j] -> a *Vector*, not an array
+            cls = type(self)
+            return cls(self._c[key])
+        index = operator_index(key)           # reject floats, accept __index__ types
+        return self._c[index]
+
+    def __iter__(self):
+        return iter(self._c)
+
+    # --- unary operators ----------------------------------------------
+    def __abs__(self):                         # abs(v) == Euclidean norm (a scalar)
+        return math.hypot(*self)
+    def __neg__(self):
+        return Vector(-x for x in self)
+    def __pos__(self):
+        return Vector(self)
+```
+
+Slicing is the subtle part. `x[1:4]`, `x[1:4:2]`, and `x[1, 2]` all route through `__getitem__`
+with different argument types, because Python builds a `slice` object (or a tuple of them) for you:
+
+```python
+class Probe:
+    def __getitem__(self, key): return key
+
+p = Probe()
+print(p[3])          # 3                         -> int index
+print(p[1:4])        # slice(1, 4, None)         -> a slice object
+print(p[1:8:2])      # slice(1, 8, 2)            -> start/stop/step
+print(p[1, 4])       # (1, 4)                    -> a tuple (multi-dim, NumPy-style)
+```
+
+That is why the slice branch must build a new `Vector` via `type(self)(...)`: every built-in
+sequence returns its own type when sliced, and a subclass-safe type should too. Use
+`operator.index` (imported below as `operator_index`) so that `v[1.5]` raises a clear
+`TypeError` instead of silently truncating.
+
+```python
+from operator import index as operator_index   # used above
+```
+
+**Infix arithmetic + reflected dispatch.** `__add__` consumes any iterable of numbers;
+`zip_longest` pads the shorter operand with zeros (sensible for embeddings of differing dims):
+
+```python
+class Vector(Vector):  # conceptually "inside the class" — methods continued
+    def __add__(self, other):
+        try:
+            pairs = zip_longest(self, other, fillvalue=0.0)
+            return Vector(a + b for a, b in pairs)
+        except TypeError:
+            return NotImplemented              # let Python try other.__radd__
+
+    def __radd__(self, other):                 # reflected: handles  [1,2,3] + v
+        return self + other                    # '+' is commutative here
+
+    def __sub__(self, other):
+        try:
+            pairs = zip_longest(self, other, fillvalue=0.0)
+            return Vector(a - b for a, b in pairs)
+        except TypeError:
+            return NotImplemented
+
+    def __mul__(self, scalar):                 # scalar multiply: v * 3
