@@ -190,3 +190,67 @@ Streaming a single completion to the client (the SSE path of a chat endpoint, ch
             async with client.stream("POST", "/v1/stream", json={"prompt": prompt}) as resp:
                 async for line in resp.aiter_lines():  # async generator yields chunks
                     if line.startswith("data: "):
+                        yield line.removeprefix("data: ")
+```
+
+This uses an async HTTP client (`httpx.AsyncClient`) whose `.stream()` is an `async with` and whose chunks arrive via `async for`. The whole path is one color: the FastAPI handler iterates with `async for` over `gateway.stream(...)` straight into a `StreamingResponse`. See [../llm-architecture-patterns-home/](../llm-architecture-patterns-home/) for the gateway and routing patterns this implements.
+
+## Tiered notes
+
+**Senior developer.** `await` does not mean "go async"; it means "suspend here until this finishes." A function with `async def` but no `await` is a sync function awkwardly wrapped in a coroutine. The model to hold is that the loop runs your code until it hits an `await` on something pending, then switches to another ready coroutine. Between two `await`s your code is atomic and needs no lock. Use `TaskGroup` as your default; use `gather` for fan-out where you want results and exceptions side by side. Do not write `async def f(): return await g()` loops expecting concurrency, because a loop of `await`s is sequential.
+
+**Operations and platform.** One event loop is one thread and uses one CPU core for the Python part. To use a multi-core machine you run N worker processes (Uvicorn or Gunicorn `--workers N`, ch24), each with its own loop. Watch for event-loop lag: if loop iteration time spikes, something is blocking the loop, such as a sync DB driver, a `requests` call, a JSON parse of a 50MB body, or a `time.sleep`. Export loop lag as a metric and alarm on it; it is the asyncio equivalent of GC pause time. Always set timeouts and bound concurrency with a `Semaphore`, because an unbounded async client is a likely source of an outage.
+
+**Architecture.** asyncio versus threads (ch20) is an I/O-bound versus CPU-bound decision. For 10,000 mostly idle connections (chat sessions, long-poll, SSE, fan-out to slow upstreams) asyncio wins clearly: each coroutine costs on the order of kilobytes, a thread costs on the order of megabytes, and the OS struggles at a few thousand. For CPU-bound work (tokenization, embedding math, image decode) asyncio gives you no benefit, and you need processes (ch29). The architectural commitment is the colored-function boundary: once a service is async, it must be async end to end, and every library it touches needs an async-native driver (asyncpg rather than psycopg2-sync; httpx rather than requests). Mixing colors carelessly is how a sync call ends up silently blocking the loop in production.
+
+**Applied to ML and LLM systems.** Concurrent LLM calls must be bounded to the provider's rate limit. An unbounded `TaskGroup` over 10,000 prompts fans out 10,000 requests in one tick; the provider answers with `429 Too Many Requests`, retries pile on, and throughput collapses. Size an `asyncio.Semaphore` to the provider's requests-per-minute (RPM divided by 60 approximates a safe in-flight count), gate every call with it inside a `TaskGroup`, and give each call its own `asyncio.timeout` so a hung generation cannot hold a slot indefinitely. The semaphore is your client-side rate limiter; tune it to the quota.
+
+```python
+import asyncio
+
+async def call_llm(prompt: str) -> str:               # async stand-in for an SDK call
+    await asyncio.sleep(0.2)                           # pretend network + generation
+    return f"reply<{prompt}>"
+
+async def run_batch(prompts: list[str], rpm: int = 600) -> list[str]:
+    sem = asyncio.Semaphore(rpm // 60)                # ❶ size to provider RPM (≈10 in-flight)
+    async def one(p: str) -> str:
+        async with sem:                              # ❷ never exceed the quota
+            async with asyncio.timeout(30):          # ❸ per-call deadline
+                return await call_llm(p)
+    async with asyncio.TaskGroup() as tg:            # ❹ structured, bounded fan-out
+        tasks = [tg.create_task(one(p)) for p in prompts]
+    return [t.result() for t in tasks]
+
+print(asyncio.run(run_batch([f"q{i}" for i in range(10_000)])))  # 10k prompts, ≤10 at a time
+```
+
+## Senior reflexes
+
+- To run N operations at once, reach for `asyncio.TaskGroup` first, or `gather` if you want fail-soft behavior. Never use a `for` loop of `await`s, which is sequential.
+- If a client could overwhelm the upstream, wrap each call in `async with semaphore:`. Bounding concurrency is the default at scale, not an option.
+- If an operation must not hang forever, place `async with asyncio.timeout(s):` around every external call. A call with no deadline is a latent incident.
+- To judge whether something is safe to call in a coroutine, ask whether it blocks. `time.sleep`, `requests`, sync DB drivers, large CPU loops, and blocking file I/O all block the loop. Offload with `asyncio.to_thread` for blocking I/O or a process pool for CPU work.
+- If your code is async but as slow as sequential, you are awaiting in a loop, or a blocking call is starving the loop. Profile loop lag.
+- Seeing `asyncio.get_event_loop()` or `ensure_future` in application code indicates legacy style. Use `asyncio.run`, `create_task`, and `TaskGroup`.
+
+## Anti-patterns and gotchas
+
+- Blocking the loop. Calling `time.sleep`, `requests.get`, or a sync DB driver inside a coroutine freezes every connection on that worker, not only the current one. The result is latency spikes across unrelated requests, loop lag, and cascading timeouts. The fix is async-native libraries or `asyncio.to_thread`.
+- Forgetting `await`, or forgetting to schedule. `fetch(x)` with no `await` returns a coroutine object that never runs and emits a `RuntimeWarning: coroutine was never awaited`. The call silently does nothing. Always `await` it or `create_task` it.
+- A loop of `await`s expecting concurrency. `for x in xs: await call(x)` is sequential. Use `TaskGroup` or `gather` to overlap the calls.
+- Fire-and-forget tasks that are garbage-collected. `asyncio.create_task(coro())` without keeping a reference can be collected mid-flight and silently cancelled. Hold the `Task`, for example in a set, until it completes, or use `TaskGroup`, which owns task lifetimes.
+- Unbounded fan-out. `gather` over 10,000 prompts opens 10,000 connections at once and overwhelms the upstream and your file-descriptor limit. Always gate with a `Semaphore`.
+- Swallowing `CancelledError`. A bare `except Exception` (or worse, `except:`) inside a coroutine can catch the `CancelledError` used for timeouts and shutdown, breaking cancellation. Let it propagate; catch `except asyncio.CancelledError:` only deliberately, and re-raise.
+- The Java `synchronized` reflex. Adding locks around state that is only touched between `await`s is pointless overhead, because there is no preemption. Use `asyncio.Lock` only when the critical section spans an `await`.
+- Mixing colors. Calling `asyncio.run()` inside an already-running loop, for example from a FastAPI handler, raises `RuntimeError: asyncio.run() cannot be called from a running event loop`. You are already in the loop, so use `await`.
+
+## Practice
+
+1. Bounded fan-out gateway. Implement `complete_batch(prompts, max_concurrency, timeout)` that calls a fake async `model_call(prompt)` (using `asyncio.sleep` and a random failure) for 200 prompts, caps in-flight calls with a `Semaphore`, applies a per-call `asyncio.timeout`, and uses a `TaskGroup`. Then write the fail-soft version with `gather(return_exceptions=True)` returning `(succeeded, failed)`. Verify that wall-clock time scales with `ceil(200/max_concurrency) * call_time` rather than `200 * call_time`.
+
+2. Prove the loop is single-threaded. Write a coroutine that runs `time.sleep(2)` (blocking) while another coroutine prints a heartbeat every 0.1s via `asyncio.sleep`. Observe the heartbeat freeze. Then replace `time.sleep` with `await asyncio.to_thread(time.sleep, 2)` and watch the heartbeat keep ticking. Explain why in one sentence.
+
+3. Streaming with a deadline. Write an async generator `stream_tokens(prompt)` that yields tokens with random inter-token delays, and a consumer that wraps the whole stream in `async with asyncio.timeout(total_budget):`. Handle the `TimeoutError` to emit a partial result plus a `"[truncated]"` marker. As an extension, bound concurrent streams with a `Semaphore` and confirm that the N+1th stream waits.
+
+Next: [22. Dynamic Attributes, Properties and Descriptors](22-descriptors-properties.md)
