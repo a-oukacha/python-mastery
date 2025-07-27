@@ -170,3 +170,90 @@ async def test_streams_tokens():
 ### Coverage
 
 `pytest-cov` wraps coverage.py. Fail the build under a threshold, the JaCoCo gate:
+
+```bash
+pytest --cov=myservice --cov-report=term-missing --cov-fail-under=85
+```
+
+---
+
+## In practice
+
+Consider a FastAPI microservice wrapping an LLM, with one endpoint that classifies text. We will test it
+(mocking the model via `dependency_overrides`, with parametrized cases and an async integration test),
+containerize it, and instrument it with OpenTelemetry and a health route.
+
+### The service (recap of ch. 24 / ch. 25)
+
+```python
+# myservice/app.py
+from fastapi import Depends, FastAPI, Response
+from pydantic import BaseModel
+
+class LLMClient:                              # the real dependency (calls Anthropic)
+    async def classify(self, text: str) -> str: ...
+
+def get_llm() -> LLMClient:                   # the DI seam — this is what tests override
+    return LLMClient()
+
+class Req(BaseModel): text: str
+class Res(BaseModel): label: str
+
+app = FastAPI()
+
+@app.post("/classify", response_model=Res)
+async def classify(req: Req, llm: LLMClient = Depends(get_llm)) -> Res:
+    return Res(label=await llm.classify(req.text))
+```
+
+### Test it: mock the model, parametrize, go async
+
+```python
+# tests/test_classify.py
+import pytest
+from httpx import AsyncClient, ASGITransport
+from myservice.app import app, get_llm
+
+class FakeLLM:                                # deterministic stand-in — no network, no cost
+    async def classify(self, text: str) -> str:
+        return "positive" if "love" in text else "negative"
+
+@pytest.fixture
+def client():
+    app.dependency_overrides[get_llm] = lambda: FakeLLM()   # ← swap the model (vs @MockBean)
+    transport = ASGITransport(app=app)
+    yield AsyncClient(transport=transport, base_url="http://test")
+    app.dependency_overrides.clear()          # critical: leaks across tests otherwise
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text, expected",
+    [("I love this", "positive"), ("awful", "negative")],
+)
+async def test_classify_endpoint(client, text, expected):
+    async with client as c:
+        resp = await c.post("/classify", json={"text": text})
+    assert resp.status_code == 200
+    assert resp.json() == {"label": expected}
+```
+
+`dependency_overrides[get_llm]` is the central technique: FastAPI resolves the override instead of the
+real `get_llm`, so there is no API key, no latency, and no flakiness, and you assert against a deterministic
+fake. Sync endpoints use `TestClient(app)`; async tests use httpx's `AsyncClient` over `ASGITransport`, which
+speaks to the app in-process without a socket.
+
+### Containerize: slim multi-stage image
+
+`uv build` produces a wheel, and a two-stage Dockerfile keeps the runtime layer small: the builder holds the
+toolchain, and the final image holds only the venv and the app.
+
+```dockerfile
+# syntax=docker/dockerfile:1
+FROM python:3.12-slim AS builder
+RUN pip install uv
+WORKDIR /app
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev          # reproducible deps from the lockfile
+
+FROM python:3.12-slim AS runtime
+WORKDIR /app
