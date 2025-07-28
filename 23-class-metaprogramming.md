@@ -60,3 +60,65 @@ print(type(Dog))          # <class 'type'>   -- Dog is an INSTANCE of type
 print(Dog.__class__)      # <class 'type'>
 print(Dog2().speak())     # woof
 print(Dog2.__mro__)       # (<class '__main__.Dog2'>, <class 'object'>)
+```
+
+Every class is an instance of `type` (its metaclass), and `type` is an instance of itself. `str.__class__ is type` and `type.__class__ is type`.
+
+Rung 1: `__init_subclass__` (Python 3.6+, PEP 487). This is a hook on the base class that Python calls automatically each time someone subclasses it. The first argument is the new subclass, not the class defining the hook, so do not decorate it with `@classmethod`, since it already behaves like one:
+
+```python
+class Plugin:
+    # Called when a SUBCLASS is created. `cls` here is the new subclass.
+    def __init_subclass__(cls, /, *, version="0", **kwargs):
+        super().__init_subclass__(**kwargs)        # play nice with the chain
+        cls.version = version                       # inject/validate per subclass
+        print(f"defined {cls.__name__} v{version}")
+
+class Auth(Plugin, version="2"):                    # kwargs flow into the hook
+    pass
+# → defined Auth v2
+print(Auth.version)   # 2
+```
+
+The keyword arguments after the base in `class Auth(Plugin, version="2")` are passed straight to `__init_subclass__`. This is Python's answer to a Java class-level annotation with attributes.
+
+Rung 2: class decorator. This is a callable that receives the already-built class and returns a class, usually the same one, mutated. It runs after `__init_subclass__`. Choose it over the hook when you want to enhance classes that do not share a base, or to avoid touching the inheritance graph at all (`@dataclass` works this way):
+
+```python
+def timed(cls):
+    """Wrap every public method to log its runtime — like a Spring @Around aspect."""
+    import time, functools
+    for name, attr in list(vars(cls).items()):
+        if callable(attr) and not name.startswith("_"):
+            @functools.wraps(attr)
+            def wrapper(self, *a, _m=attr, **k):
+                t0 = time.perf_counter()
+                try:
+                    return _m(self, *a, **k)
+                finally:
+                    print(f"{cls.__name__}.{_m.__name__} took {time.perf_counter()-t0:.4f}s")
+            setattr(cls, name, wrapper)
+    return cls
+
+@timed
+class Report:
+    def build(self): return sum(range(1_000_00))
+
+Report().build()   # → Report.build took 0.00…s
+```
+
+Rung 3: metaclass, a last resort. This is a subclass of `type`. You control class creation itself by overriding `__new__`, the only place to do things that must happen before the class exists, above all configuring `__slots__`, which is too late to set in `__init_subclass__` or a decorator:
+
+```python
+class SlottedMeta(type):
+    def __new__(mcls, name, bases, ns):
+        # Inject __slots__ from declared class attrs BEFORE the class is built.
+        ns.setdefault("__slots__", tuple(k for k in ns if not k.startswith("__")))
+        return super().__new__(mcls, name, bases, ns)
+
+class Point(metaclass=SlottedMeta):
+    pass   # (real use would declare fields; shown minimal)
+```
+
+The order of operations when Python executes a `class` statement is: metaclass `__prepare__`, run the class body, metaclass `__new__` and `__init__`, base `__init_subclass__`, descriptor `__set_name__`, class decorators, then bind the name. The lower the rung, the later and safer it fires.
+
