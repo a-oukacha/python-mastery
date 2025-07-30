@@ -157,3 +157,82 @@ DIM = 768  # embedding dimension
 # ❌ Naive: a Python list of floats. Each float is a boxed PyObject.
 vec_list = [0.1 * i for i in range(DIM)]
 print(sys.getsizeof(vec_list))                 # ~6–7 KB JUST for the pointer array...
+print(sys.getsizeof(vec_list) + sum(sys.getsizeof(x) for x in vec_list))  # +24 B/float boxed
+
+# ✅ array.array: contiguous packed doubles, like a C double[]. ~8 bytes/element, zero boxing.
+vec_arr = array("f", (0.1 * i for i in range(DIM)))   # 'f' = 4-byte float32 (model dtype)
+print(vec_arr.itemsize, len(vec_arr))                 # 4 768
+
+# ✅ NumPy: the real answer. Typed, contiguous, and VECTORIZED.
+batch = np.zeros((32, DIM), dtype=np.float32)         # 32 vectors, one block of memory
+batch[0] = np.frombuffer(vec_arr, dtype=np.float32)   # zero-copy load from the array
+normed = batch / np.linalg.norm(batch, axis=1, keepdims=True)  # whole batch, in C, no Python loop
+```
+
+The list is wrong and the array or NumPy is right for the following reasons:
+
+| | `list[float]` | `array('f')` | `np.ndarray(float32)` |
+|---|---|---|---|
+| Layout | pointers to boxed floats | packed bytes | packed bytes, n-D |
+| Bytes / 768-vec (f32) | ~25–30 KB | ~3 KB | ~3 KB |
+| Element-wise math | Python loop | Python loop | vectorized in C, releases GIL |
+| Slicing | copy | copy | view (zero-copy) |
+| Fits the model API | no (must convert) | almost | yes (tensors expect this) |
+
+```python
+# token-id batches: ids are ints, batches are ragged -> deque to stream + pad, array per row
+import collections
+window = collections.deque(maxlen=4096)        # rolling context window, O(1) eviction
+for tok in token_stream:
+    window.append(tok)                          # drops oldest automatically when full
+ids = array("q", window)                        # 8-byte ints, ready to hand off / memmap
+```
+
+```python
+# memoryview: reinterpret the SAME bytes without copying — reshape a flat buffer to a matrix
+buf = array("f", range(6))
+mv  = memoryview(buf).cast("f", [2, 3])         # view as 2x3, shares memory with buf
+mv[0, 0] = 99.0                                 # writes straight through to buf
+```
+
+The general rule is that a Python `list` is for heterogeneous, reference-oriented data (records,
+objects, mixed types). The moment your sequence becomes "N numbers of the same type that I will do
+math on," you have left `list` territory: use `array.array` for storage and I/O, and NumPy for
+computation. NumPy is the gateway, because every ML and tensor library (PyTorch, JAX, scikit-learn)
+speaks ndarray (ch16, ch31).
+
+---
+
+## Tiered notes
+
+**Senior developer.** Prefer a comprehension when you are building a list, and prefer a generator
+expression when you are feeding an aggregate (`sum`, `max`, `any`, `"".join(...)`) or a large stream,
+since it never materializes the intermediate. Use a `tuple` for any sequence you do not intend to
+mutate: it signals fixed length to the reader, is hashable (usable as a dict key or set member, ch05),
+and is cheaper to allocate. A multi-field sort uses a tuple key: `key=lambda r: (r.priority, -r.score,
+r.name)`.
+
+**Operations and platform.** Switching from `list[float]` to `array` or NumPy is a real
+memory-footprint lever for pods. A 10M-double `array` is 80 MB flat, while the equivalent `list` is
+several hundred MB and fragments the heap. `array.tofile`/`fromfile` and `numpy.save`/`load` (with
+`mmap_mode='r'`) let you persist and memory-map feature stores so a dataset larger than RAM still
+streams. Binary load is roughly 60 times faster than parsing floats from text, which matters for
+cold-start model warmup.
+
+**Architecture.** The container-versus-flat distinction is a contract decision. Expose flat numeric
+buffers (ndarray, `memoryview`) at hot internal boundaries (batching, feature transforms) for
+zero-copy and vectorization, and expose records (tuples or Pydantic models) at API boundaries for
+clarity and validation. `memoryview` is your no-copy-across-subsystems primitive, the Python analog of
+passing a `ByteBuffer` slice instead of `Arrays.copyOfRange`. Do not let a `list` of boxed numbers sit
+on a hot path; it is a latent scaling problem.
+
+**Applied to ML and LLM systems.** Token-id sequences and batches are numbers plus math, so they
+belong in a typed NumPy array (`int32` or `float32`), not a `list[list[int]]`. But requests have
+different lengths, and a model wants a rectangular tensor, so a real batch needs padding to a common
+length plus an attention mask telling the model which positions are real. Pre-fill an `int32` matrix
+with the pad id, copy each sequence into its row, and set the mask:
+
+```python
+import numpy as np
+
+batch = [[101, 7592, 102], [101, 2129, 2024, 2017, 102], [101, 9, 102, 1]]
