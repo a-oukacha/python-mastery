@@ -172,3 +172,90 @@ from operator import mul
 import unicodedata
 
 triple = partial(mul, 3)               # bind first positional arg
+print(triple(7))                       # 21
+print(list(map(triple, range(1, 5))))  # [3, 6, 9, 12]
+
+nfc = partial(unicodedata.normalize, 'NFC')   # adapt 2-arg fn to 1-arg callback
+print(nfc('café') == nfc('café'))  # True — both normalize to 'café'
+print(triple.func, triple.args)               # <built-in function mul> (3,)
+```
+
+### Closures and `nonlocal`: free variables that outlive their scope
+
+```python
+def make_averager():
+    count = 0
+    total = 0
+    def averager(value):
+        nonlocal count, total      # without this, `count += 1` makes a NEW local -> UnboundLocalError
+        count += 1
+        total += value
+        return total / count
+    return averager
+
+avg = make_averager()
+print(avg(10), avg(20), avg(30))   # 10.0 15.0 20.0  — state lives in the closure
+print(avg.__code__.co_freevars)    # ('count', 'total')
+print([c.cell_contents for c in avg.__closure__])  # [3, 60.0]
+```
+
+A free variable is a name used in `averager` but bound in the enclosing scope. Reading it works
+automatically; rebinding an immutable value (`count += 1`) requires `nonlocal`, or Python treats it as a
+brand-new local and raises `UnboundLocalError`. This is the most common closure trap for Java developers, because Java's
+captured locals are effectively final, so you never encounter it there.
+
+### `map`/`filter` vs comprehensions: prefer the comprehension
+
+```python
+nums = range(6)
+print(list(map(lambda n: n*n, filter(lambda n: n % 2, nums))))  # [1, 9, 25]
+print([n*n for n in nums if n % 2])                             # [1, 9, 25]  — clearer, no lambdas
+```
+
+---
+
+## In practice: an LLM tool registry with pluggable handlers
+
+A representative first-class-functions system in an LLM gateway has three parts: a tool registry (a `dict[str,
+Callable]` mapping a tool name the model emits to the Python code that runs it), pluggable
+strategy callbacks, and a configured callable handler that carries state across calls. This is
+the runtime behind tool or function calling (LLM Architecture Patterns ch. 03). The schema is the
+contract; this is the dispatch.
+
+```python
+from __future__ import annotations
+from dataclasses import dataclass, field
+from functools import partial, reduce
+from operator import add
+from typing import Any, Callable
+
+# A tool is just a callable. The registry is just a dict name -> callable.
+ToolFn = Callable[..., Any]
+REGISTRY: dict[str, ToolFn] = {}
+
+def tool(name: str) -> Callable[[ToolFn], ToolFn]:
+    """Register a function as an LLM tool under `name` (preview of ch.09 decorators)."""
+    def register(fn: ToolFn) -> ToolFn:
+        REGISTRY[name] = fn
+        return fn                      # return the function unchanged — it's still first-class
+    return register
+
+@tool("get_weather")
+def get_weather(city: str) -> str:
+    return f"{city}: 21°C, clear"
+
+@tool("sum_numbers")
+def sum_numbers(values: list[float]) -> float:
+    return reduce(add, values, 0.0)    # operator.add instead of a lambda
+
+def dispatch(tool_call: dict[str, Any]) -> Any:
+    """Run a model-emitted tool_use {'name':..., 'args':{...}} against the registry."""
+    fn = REGISTRY.get(tool_call["name"])
+    if fn is None:
+        raise LookupError(f"unknown tool: {tool_call['name']!r}")
+    return fn(**tool_call["args"])      # behavior selected by data, not by an if/elif ladder
+
+print(dispatch({"name": "get_weather", "args": {"city": "Lyon"}}))
+print(dispatch({"name": "sum_numbers", "args": {"values": [1, 2, 3]}}))
+```
+
