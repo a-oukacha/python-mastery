@@ -156,3 +156,81 @@ class Span:
         return cls(d["text"], d["start"], d["end"], d.get("label", ""))
 
     @staticmethod
+    def overlaps(a: "Span", b: "Span") -> bool:
+        # STATIC — needs neither instance nor class; a plain function in disguise
+        return a.start < b.end and b.start < a.end
+
+
+m = re.search(r"\bBerlin\b", "I flew to Berlin today")
+span = Span.from_match(m, "GPE")           # Span(text='Berlin', start=10, end=16, label='GPE')
+```
+
+`@classmethod` receives the class as `cls`. This is the Pythonic answer to Java static factories (`Span.of(...)`, `Span.fromMatch(...)`), and it is subclass-aware: `RefinedSpan.from_dict(d)` returns a `RefinedSpan`. `@staticmethod` receives nothing special; it is a function that happens to live in the class namespace. In practice you will write `@classmethod` often and `@staticmethod` rarely, because a module-level function is usually clearer.
+
+### `__slots__`: trade flexibility for memory
+
+```python
+class Span:
+    __slots__ = ("_text", "_start", "_end", "_label")
+    # ...
+
+s = Span("Berlin", 11, 17, "GPE")
+s.__dict__        # AttributeError: no per-instance dict
+s.confidence = 1  # AttributeError: 'Span' object has no attribute 'confidence'
+```
+
+Declaring `__slots__` tells Python that these are the only instance attributes. It drops the per-instance `__dict__` and stores fields in a compact C array. For 10M `Span` objects in an NLP pipeline that is the difference between about 1.6 GB and a few hundred MB. The cost is that there are no dynamic attributes, which is helpful here because it makes the object more record-like. Two things to watch: `__slots__` is not fully inherited, so redeclare it in subclasses or they regain a `__dict__`, and put `"__weakref__"` in the tuple if the object must support weak references.
+
+---
+
+## In practice: the `Span` value object in an NLP pipeline
+
+A tokenizer or NER stage emits `Span` objects that flow through deduplication, set operations, grouping by label, and serialization. Every one of those steps leans on the protocols above. Assume `Span` is the full class assembled in *Core mechanics* (`__slots__`, properties, `_key`, `__repr__`/`__str__`, `__eq__`/`__hash__`, `__format__`, `from_match`/`from_dict`), plus two small additions:
+
+```python
+    __match_args__ = ("text", "start", "end", "label")   # enables structural pattern matching
+
+    def as_dict(self) -> dict:                            # JSON-friendly export, mirrors from_dict
+        return {"text": self.text, "start": self.start,
+                "end": self.end, "label": self.label}
+```
+
+```python
+import re
+from collections import defaultdict
+
+text = "Berlin and Berlin are in Berlin"
+spans = [Span.from_match(m, "GPE") for m in re.finditer(r"\bBerlin\b", text)]
+
+# 1. dedup by VALUE (different offsets => different spans) — needs __hash__ + __eq__
+unique = set(spans)                        # 3 distinct spans (different offsets)
+
+# 2. group by label — Span is a usable dict key
+by_label: dict[str, list[Span]] = defaultdict(list)
+for sp in spans:
+    by_label[sp.label].append(sp)
+
+# 3. friendly logging vs precise debugging
+print(spans[0])                            # 'Berlin'@0:6 [GPE]      (__str__)
+print(repr(spans[0]))                      # Span(text='Berlin', ...) (__repr__)
+print(f"{spans[0]:label}")                 # GPE                      (__format__)
+
+# 4. round-trip through JSON-friendly dicts; __eq__ makes the assertion meaningful
+assert [Span.from_dict(sp.as_dict()) for sp in spans] == spans
+
+# 5. structural pattern matching, thanks to __match_args__
+match spans[0]:
+    case Span(label="GPE", start=s, end=e):
+        print(f"geo-political entity at {s}:{e}")
+```
+
+The deduplication in step 1 works only because `Span` honors the `__eq__`/`__hash__` contract. This is the failure mode a Java developer hits when they override `equals` but forget `hashCode`, except that Python would have made the object unhashable outright if you had skipped `__hash__`.
+
+**Defensive copying.** `Span` is immutable, so sharing references is safe and copies are free; `copy.copy(span)` can return `span` itself. The danger appears when a value object holds a mutable field, such as a `list` of sub-spans or a `dict` of attributes. In that case `__init__` must copy it on the way in, and any accessor must hand back a copy or a read-only view, or callers can mutate the internals of your "immutable" object. This is the same aliasing bug as returning your internal `List` from a Java getter instead of `Collections.unmodifiableList(...)`.
+
+```python
+class Sentence:
+    __slots__ = ("_spans",)
+    def __init__(self, spans):
+        self._spans = tuple(spans)         # copy + freeze on the way IN
+    @property
