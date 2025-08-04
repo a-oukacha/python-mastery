@@ -305,3 +305,80 @@ The validators form an anti-corruption layer at the field level, the same DDD bo
 **Senior developer.** Descriptors only work as class attributes. Assign `Quantity()` in a class body, never in `__init__`. Put `__set__`-based validation in a descriptor when the rule repeats across fields or classes; reach for a one-off `@property` when it applies to a single field.
 
 ---
+
+## Tiered notes
+
+**Senior developer.** `@property` is for one attribute's logic in one class; a descriptor is for reusable logic across many attributes or classes. Do not reach for descriptors when a property suffices, since they are framework-grade tooling. Remember that a read-only `@property` raises `AttributeError` on assignment by default (the property's own `__set__` does this), which is often what you want.
+
+**Operations and platform.** `@property` and `__getattr__` make attribute access run code, which is invisible in profilers that attribute time to the call site rather than the descriptor. A hot loop reading a computed `obj.subtotal` thousands of times is a real cost; cache with `functools.cached_property` (a non-data descriptor) when the inputs do not change. Lazy `__getattr__` loaders can hide N+1 I/O behind ordinary-looking attribute reads.
+
+**Architecture.** Descriptors are the seam that frameworks hook into: ORMs (SQLAlchemy `Column` and `mapped_column`, Django fields), Pydantic v2 fields, and `@property` itself all are descriptors. Understanding the protocol lets you read framework internals, build declarative field libraries, and reason about why a model attribute behaves as it does. It is the Python equivalent of understanding JPA's field interception, except that it is plain language with no bytecode agent. Keep validation in descriptors next to the domain model so the schema and the rules cannot drift (the schema-ownership argument, ch. 13).
+
+**Applied to ML and LLM systems.** LLM sampling parameters have fixed valid ranges (`temperature` 0 to 2, `top_p` 0 to 1). A reusable validating descriptor enforces them by construction: an out-of-range value cannot be assigned, so it never reaches the API. One `BoundedFloat` class, declared once per field, replaces copy-pasted `if not 0 <= x <= 1` checks scattered across the codebase.
+
+```python
+class BoundedFloat:
+    """Descriptor: a float clamped to [lo, hi] — invalid values can't be stored."""
+    def __init__(self, lo: float, hi: float):
+        self.lo, self.hi = lo, hi
+
+    def __set_name__(self, owner, name):
+        self.storage = name                       # 'temperature' / 'top_p'
+
+    def __set__(self, instance, value):
+        if not (self.lo <= value <= self.hi):
+            raise ValueError(f"{self.storage}={value} out of range [{self.lo}, {self.hi}]")
+        instance.__dict__[self.storage] = float(value)
+
+    def __get__(self, instance, owner):
+        return self if instance is None else instance.__dict__[self.storage]
+
+
+class LLMConfig:
+    temperature = BoundedFloat(0.0, 2.0)          # class attrs → __set_name__ fires
+    top_p = BoundedFloat(0.0, 1.0)
+
+    def __init__(self, temperature=1.0, top_p=1.0):
+        self.temperature = temperature            # validated on assignment
+        self.top_p = top_p
+
+cfg = LLMConfig(temperature=0.7, top_p=0.9)
+print(cfg.temperature, cfg.top_p)                 # 0.7 0.9
+# LLMConfig(temperature=2.5)                       # ValueError: temperature=2.5 out of range [0.0, 2.0]
+# cfg.top_p = 1.5                                   # ValueError: top_p=1.5 out of range [0.0, 1.0]
+```
+
+---
+
+## Senior reflexes
+
+- For a new attribute, make it a plain public attribute first. Add `@property` only when a real need (validation, computation, laziness) appears, and the call site will not change when you do.
+- For validation repeated across fields, use a reusable descriptor rather than copy-pasted properties. One rule per `validate` method, with storage handled once in a base class.
+- If a `@property` is slow on every read, it is recomputing; switch to `functools.cached_property`.
+- To build a proxy, lazy facade, or config object, use `__getattr__` (the miss hook), and add `__setattr__` if writes must stay consistent. Do not reach for `__getattribute__`.
+- When reading framework source and a field appears to work without explicit code, it is a descriptor. Look for `__get__` and `__set__`.
+- If you wrote a Java-style `get_x()`/`set_x()` pair in Python, replace it with a bare attribute, or a `@property` if it has logic.
+
+---
+
+## Anti-patterns and gotchas
+
+- The Java getter/setter reflex. Writing `get_weight()` and `set_weight()` to be safe breaks `obj.weight` ergonomics and signals non-idiomatic code. Use a public attribute now and a `@property` later.
+- Storing descriptor state on `self`, the descriptor. `self.value = value` inside `__set__` shares one slot across all managed instances, so every object overwrites every other. Always store in `instance.__dict__[self.storage_name]`.
+- Defining a descriptor in `__init__`. Descriptors must be class attributes; assign them in the class body. In `__init__` they are ordinary objects and the protocol never fires.
+- Infinite recursion in `__getattr__`. Accessing `self._data` inside `__getattr__` when `_data` itself is missing re-enters `__getattr__` indefinitely. Guard the access, and in `__init__` set internal state via `self.__dict__[...]` to bypass interception.
+- Overriding `__getattribute__`. It fires on every access, including `self.anything`, so one unguarded `self.x` produces infinite recursion. Use `__getattr__`, the miss-only hook.
+- Forgetting `__get__` on a read-only data descriptor. Without `__get__`, writing a namesake value to the instance `__dict__` can shadow the descriptor in edge cases; code both `__get__` and `__set__` for full control.
+- Heavy logic behind an attribute. A `@property` that does I/O or expensive work surprises every caller who believes they are reading a field. If it is expensive or has side effects, make it a method, where parentheses signal cost, or cache it.
+
+---
+
+## Practice
+
+1. Reusable validator library. Extend the `Validated` base with `Range(min, max)`, `Regex(pattern)`, and `OneOf(*choices)` descriptors. Build an `OrderLine` and a `Customer` domain model that share them. Verify that storage is per-instance (two instances do not interfere) and that class-level access (`OrderLine.quantity`) returns the descriptor rather than an error.
+
+2. Lazy config proxy. Implement `RemoteConfig` that wraps a dict and uses `__getattr__` to fetch nested keys as attributes (returning nested proxies), and `__setattr__` to make it read-only after construction. Add a `__getattr__` guard that avoids infinite recursion. As an extension, make one key expensive and load it lazily only on first access, then cache it.
+
+3. Prove the precedence rule. Write a `@property`-based field and a `functools.cached_property` field on the same class. Show that you cannot shadow the property by writing to `__dict__` (the data descriptor wins) but the `cached_property` result does land in `__dict__` and shadows itself after the first read (non-data). Explain in one sentence why methods are overridable but properties are not.
+
+Next: [23. Class Metaprogramming](23-class-metaprogramming.md)
