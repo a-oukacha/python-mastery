@@ -148,3 +148,79 @@ names = cast(list[str], raw)     # checker now believes list[str]. NO runtime ch
 # cast is a promise to mypy, not a conversion. Lie and it'll bite you at runtime.
 ```
 
+## In practice
+
+This example types a microservice's service layer, its repository interface, and an LLM client wrapper. Here the hints are the contract that lets the layers be swapped and tested.
+
+```python
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Protocol, Literal, Final, NewType
+
+# Domain ids as distinct types — can't pass an OrderId where a UserId is wanted.
+UserId = NewType("UserId", str)
+OrderId = NewType("OrderId", str)
+
+@dataclass(frozen=True)
+class Order:
+    id: OrderId
+    user_id: UserId
+    total: float
+    status: Literal["pending", "paid", "shipped"]   # closed set, enforced by mypy
+
+# --- Repository interface: a Protocol == a Spring-Data-style port, no `implements`. ---
+class OrderRepository(Protocol):
+    def get(self, oid: OrderId) -> Order | None: ...          # nullable read
+    def list_for_user(self, uid: UserId) -> Sequence[Order]: ...
+    def save(self, order: Order) -> None: ...
+
+# A concrete adapter satisfies the port STRUCTURALLY — having the methods is enough.
+class InMemoryOrders:
+    def __init__(self) -> None:
+        self._db: dict[OrderId, Order] = {}
+    def get(self, oid: OrderId) -> Order | None:
+        return self._db.get(oid)
+    def list_for_user(self, uid: UserId) -> list[Order]:      # list <: Sequence ✓
+        return [o for o in self._db.values() if o.user_id == uid]
+    def save(self, order: Order) -> None:
+        self._db[order.id] = order
+
+# --- LLM client wrapper: a typed boundary around a non-deterministic dependency. ---
+class TokenUsage(TypedDict):
+    prompt_tokens: int
+    completion_tokens: int
+
+@dataclass(frozen=True)
+class Completion:
+    text: str
+    usage: TokenUsage
+
+class LLMClient(Protocol):                                    # the port we depend on
+    def complete(self, prompt: str, *, max_tokens: int = 512) -> Completion: ...
+
+class OrderSummaryService:
+    """Depends on ABSTRACTIONS (Protocols), exactly like constructor injection in Spring."""
+    def __init__(self, repo: OrderRepository, llm: LLMClient) -> None:
+        self._repo: Final = repo
+        self._llm: Final = llm
+
+    def summarize_user(self, uid: UserId) -> str:
+        orders = self._repo.list_for_user(uid)               # typed -> autocomplete + checks
+        if not orders:
+            return "No orders."
+        lines = "\n".join(f"{o.id}: {o.total:.2f} ({o.status})" for o in orders)
+        result = self._llm.complete(f"Summarize these orders:\n{lines}")
+        return result.text
+
+# Wiring: any object with the right shape works. A fake LLM for tests is just a class.
+class FakeLLM:
+    def complete(self, prompt: str, *, max_tokens: int = 512) -> Completion:
+        return Completion(text="2 orders, all paid.",
+                          usage={"prompt_tokens": 20, "completion_tokens": 6})
+
+service = OrderSummaryService(repo=InMemoryOrders(), llm=FakeLLM())
+print(service.summarize_user(UserId("u_1")))
+```
+
+The payoff is the same as in Java: the service depends on the `OrderRepository` and `LLMClient` interfaces, so you inject a real adapter in production and a fake in tests. The difference is that nobody writes `implements`, and the guarantee holds only when `mypy --strict` is green in CI. Chapter 13 previews Pydantic, which turns these same hints into runtime-validated models, closing the gradual-typing gap exactly where untrusted data (HTTP bodies, LLM JSON) enters. Chapter 24 covers FastAPI, which reads the same hints at runtime to build request validation and OpenAPI. That is a rare case where Python hints do have a runtime effect, because a framework chose to read them.
+
