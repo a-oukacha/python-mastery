@@ -224,3 +224,78 @@ print(service.summarize_user(UserId("u_1")))
 
 The payoff is the same as in Java: the service depends on the `OrderRepository` and `LLMClient` interfaces, so you inject a real adapter in production and a fake in tests. The difference is that nobody writes `implements`, and the guarantee holds only when `mypy --strict` is green in CI. Chapter 13 previews Pydantic, which turns these same hints into runtime-validated models, closing the gradual-typing gap exactly where untrusted data (HTTP bodies, LLM JSON) enters. Chapter 24 covers FastAPI, which reads the same hints at runtime to build request validation and OpenAPI. That is a rare case where Python hints do have a runtime effect, because a framework chose to read them.
 
+## Tiered notes
+
+**Senior developer.** Prefer `X | None` over `Optional[X]`, builtin `list[int]` over `typing.List[int]`, and `collections.abc` (`Callable`, `Iterable`, `Sequence`, `Mapping`) over the deprecated `typing` aliases. Use `reveal_type(x)` while developing; it is a pseudo-function mypy understands, which you delete afterward because it errors at runtime. Annotate signatures and public boundaries first; local variables are usually inferred. Use `type` aliases for readability: `type Json = dict[str, "Json"] | list["Json"] | str | int | float | bool | None`.
+
+**Operations and platform.** mypy is the type compiler. Make it a required CI gate, or the hints rot. A minimum viable `pyproject.toml`:
+
+```toml
+[tool.mypy]
+python_version = "3.12"
+strict = true                    # turns on the full strict bundle
+warn_unused_ignores = true
+warn_redundant_casts = true
+```
+
+`strict = true` bundles `disallow_untyped_defs`, `disallow_any_generics`, `warn_return_any`, and more. Adopt it gradually on a legacy codebase with per-module overrides rather than scattering `# type: ignore`. Ship `py.typed` (an empty marker file) in your package so downstream consumers see your hints. Consider `pyright` (faster, used by VS Code and Pylance) alongside or instead of mypy.
+
+**Architecture.** Types serve as architectural contracts without a separate IDL. A `Protocol` is a port (in hexagonal architecture or DDD) defined by capability rather than lineage. Adapters conform by shape, which removes the "implement this interface across three repositories" coupling Java imposes. Decide team-wide whether you are a typed shop. Gradual typing's flexibility is also its liability: a codebase that is 40% annotated lies about the other 60%. Put `Protocol`s next to the domain they serve, version them like API contracts, and treat a mypy error in CI as a failed build.
+
+**Applied to ML and LLM systems.** The LLM boundary is the fuzziest seam in the system, so type it to make the fuzziness checkable. A `TypedDict` pins the shape of a chat message (mypy rejects a misspelled `role` before the API ever sees it), and a `Protocol` makes the provider swappable: Anthropic, OpenAI, a local model, or a `FakeLLM` in tests all satisfy `LLMClient` structurally, so your agent code depends on the shape rather than the SDK. No network or SDK is involved; the contract is the point.
+
+```python
+from typing import Literal, Protocol, TypedDict
+
+Role = Literal["user", "assistant", "system"]   # closed set — "agent" won't type-check
+
+class Message(TypedDict):                        # the wire shape of one chat turn
+    role: Role
+    content: str
+
+class LLMClient(Protocol):                        # the port: any provider that fits the shape
+    def complete(self, messages: list[Message]) -> str: ...
+
+class FakeLLM:                                    # a test double — no `implements`, just the method
+    def complete(self, messages: list[Message]) -> str:
+        return f"(fake reply to {len(messages)} msgs, last role={messages[-1]['role']})"
+
+def run_agent(llm: LLMClient, prompt: str) -> str:   # depends on the Protocol, swap freely
+    history: list[Message] = [
+        {"role": "system", "content": "You are concise."},
+        {"role": "user", "content": prompt},
+    ]
+    return llm.complete(history)
+
+print(run_agent(FakeLLM(), "Summarize type hints in one line."))
+# Swap FakeLLM for a real `AnthropicLLM` (model="claude-opus-4-8") in prod — run_agent never changes.
+# A typo like {"role": "agnet", ...} is a mypy error, not a 4am production 400.
+```
+
+## Senior reflexes
+
+- "Does this run with the types?" is the wrong question. The runtime ignores them. The question is whether `mypy --strict` is green. If mypy is not in CI, you have docstrings, not types.
+- Reach for `X | None`, not `Optional`, and handle the `None` branch. mypy narrows after an `if x is not None:` guard.
+- Accept abstract, return concrete. Parameter types should be `Iterable`, `Sequence`, or `Mapping`; return types should be `list` or `dict`. Widen inputs, narrow outputs.
+- Define a `Protocol` before a base class. Reach for structural typing first, and inherit only for shared implementation, not for shared type (ch14).
+- Treat an `Any` in a signature as a hole. It does not mean "anything"; it means the checker is switched off. Replace it with `object` plus narrowing, a `Protocol`, or a generic `T`.
+- Use `reveal_type()` to debug inference, then delete it before committing.
+
+## Anti-patterns and gotchas
+
+- **Believing hints are enforced.** `def f(x: int)` then `f("s")` runs fine until something uses `x` as an int. The hint is inert. The failure is that you ship "validated" code that validates nothing because mypy never ran.
+- **`Any` as Java's `Object`.** `Any` silences the checker and propagates: one `Any` return type makes every caller `Any`. Use `object` for "truly any object," then narrow with `isinstance`.
+- **`cast()` as a runtime cast.** `cast(User, x)` does nothing at runtime, with no check and no conversion. The failure is that mypy goes green and production throws `AttributeError` on the wrong object. Cast only when you genuinely know more than the checker.
+- **Hints with no checker in CI.** Annotations that everyone trusts and nothing verifies are worse than no hints, because they mislead. Wire mypy into the pipeline.
+- **Mutating a `Sequence` parameter.** `Sequence` signals read-only; if you call `.append`, you need `list` (a `MutableSequence`). Picking too narrow a parameter type also needlessly rejects valid callers, for example demanding `list` when `Iterable` would do.
+- **`# type: ignore` with no code.** Blanket ignores hide real errors and never expire. Use `# type: ignore[error-code]` with `warn_unused_ignores`. And drop `typing.List`, `Dict`, and `Optional` in favor of `list`, `dict`, and `X | None`.
+
+## Practice
+
+1. **Make the contract real.** Take the `OrderSummaryService` above, drop it in a file, and run `mypy --strict`. Now introduce three bugs and confirm mypy catches each: (a) pass a `UserId` where an `OrderId` is expected, (b) set an `Order.status` to `"refunded"`, (c) return `result` (the `Completion`) instead of `result.text` from `summarize_user`. Then prove the runtime does not care by deleting the mypy step and running the broken code, and observe which bugs crash and which pass silently.
+
+2. **Generic repository.** Write `class Repository[T]` with `get(self, id: str) -> T | None`, `save(self, item: T) -> None`, and `all(self) -> list[T]`, backed by an in-memory dict. Make an `OrderRepo = Repository[Order]` and a `UserRepo = Repository[User]`. Add a bounded version `def newest[T: HasCreatedAt](items: Sequence[T]) -> T` where `HasCreatedAt` is a `Protocol` with a `created_at: datetime` attribute. Verify with `reveal_type` that mypy infers the element type correctly.
+
+3. **Type the LLM boundary.** Define a `ChatMessage` `TypedDict` (`role: Literal["system", "user", "assistant"]`, `content: str`) and an `LLMClient` `Protocol` with `chat(self, messages: Sequence[ChatMessage]) -> Completion`. Implement a `FakeLLM` and a thin `AnthropicLLM` adapter (sketch the call; do not wire real network). Confirm a `ChatMessage` with `role: "agent"` is rejected by mypy, then note in a comment where ch13 (Pydantic) would add the runtime validation this static contract cannot provide for untrusted input.
+
+Next: [11. Patterns with First-Class Functions](11-functional-patterns.md)
