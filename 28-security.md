@@ -74,3 +74,79 @@ try:
         hashed = ph.hash("hunter2")
 except VerifyMismatchError:
     print("bad password")
+```
+
+### JWT: structure, signing, validation
+
+A JWT is three base64url segments: `header.payload.signature`. The header names the algorithm (`RS256`,
+`HS256`, and so on) and a key id (`kid`). The payload holds claims: `sub`, `iss`, `aud`, `exp`, `iat`,
+plus your custom ones. The signature is over `header.payload`.
+
+```python
+import jwt                       # PyJWT
+import datetime as dt
+
+SECRET = "dev-only-symmetric-secret"   # HS256: same key signs and verifies
+
+def make_token(sub: str, scopes: list[str]) -> str:
+    now = dt.datetime.now(tz=dt.timezone.utc)
+    payload = {
+        "sub": sub,
+        "scope": " ".join(scopes),          # OAuth2 convention: space-delimited string
+        "iss": "auth.internal",
+        "aud": "llm-gateway",
+        "iat": now,
+        "exp": now + dt.timedelta(minutes=15),   # short-lived access tokens
+    }
+    return jwt.encode(payload, SECRET, algorithm="HS256")
+
+token = make_token("user-42", ["chat:invoke", "models:read"])
+
+# Validation pins algorithm + audience + issuer. NEVER pass algorithms=None or trust the header.
+claims = jwt.decode(
+    token, SECRET,
+    algorithms=["HS256"],          # explicit allow-list — the alg-confusion defense
+    audience="llm-gateway",
+    issuer="auth.internal",
+    options={"require": ["exp", "iat", "sub"]},
+)
+print(claims["sub"], claims["scope"])     # user-42 chat:invoke models:read
+```
+
+PyJWT raises typed exceptions you handle explicitly:
+
+```python
+from jwt import ExpiredSignatureError, InvalidAudienceError, InvalidTokenError
+
+try:
+    jwt.decode(token, SECRET, algorithms=["HS256"], audience="wrong-svc")
+except ExpiredSignatureError:
+    ...   # 401, token expired
+except InvalidAudienceError:
+    ...   # 401, token not meant for this service
+except InvalidTokenError:
+    ...   # 401, base class — signature, malformed, etc.
+```
+
+### FastAPI security utilities: the dependency, auto-documented
+
+`OAuth2PasswordBearer` is a dependency that pulls the `Authorization: Bearer <token>` header and
+registers the scheme in OpenAPI so that `/docs` shows an Authorize button (ch.24). It does not validate
+the token; that is the job of your `get_current_user`.
+
+```python
+from typing import Annotated
+from fastapi import FastAPI, Depends, HTTPException, status, Security
+from fastapi.security import OAuth2PasswordBearer, SecurityScopes
+from pydantic import BaseModel, ValidationError
+
+app = FastAPI()
+
+oauth2_scheme = OAuth2PasswordBearer(
+    tokenUrl="token",                          # the login route, for the docs flow
+    scopes={                                   # documented in OpenAPI / shown in /docs
+        "chat:invoke": "Call the LLM",
+        "models:read": "List available models",
+        "admin": "Tenant administration",
+    },
+)
