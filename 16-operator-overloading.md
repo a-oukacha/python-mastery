@@ -138,3 +138,72 @@ class Vector(Vector):  # conceptually "inside the class" — methods continued
             return NotImplemented
 
     def __mul__(self, scalar):                 # scalar multiply: v * 3
+        try:
+            factor = float(scalar)
+        except TypeError:
+            return NotImplemented
+        return Vector(n * factor for n in self)
+    __rmul__ = __mul__                          # 3 * v  -> same result
+```
+
+The dispatch for `a + b` proceeds in order: first `a.__add__(b)` unless it returns
+`NotImplemented`; then `b.__radd__(a)` unless that returns `NotImplemented`; otherwise a
+`TypeError`. Returning the `NotImplemented` sentinel (not raising `NotImplementedError`) is how
+you signal that you do not handle this operand and the other side should be given a turn.
+
+**The `@` operator: dot product (PEP 465).** Before 3.5 you wrote `numpy.dot(a, b)`; now `a @ b`
+mirrors the math:
+
+```python
+class Vector(Vector):
+    def __matmul__(self, other):
+        if isinstance(other, abc.Sized) and isinstance(other, abc.Iterable):
+            if len(self) == len(other):
+                return sum(a * b for a, b in zip(self, other, strict=True))
+            raise ValueError("@ requires vectors of equal length")
+        return NotImplemented                  # goose typing: any Sized+Iterable works
+    __rmatmul__ = __matmul__
+
+va, vz = Vector([1, 2, 3]), Vector([5, 6, 7])
+print(va @ vz)            # 38.0  == 1*5 + 2*6 + 3*7
+print([10, 20, 30] @ vz)  # 380.0 via __rmatmul__ — list has no __matmul__
+print(va @ 3)             # TypeError: unsupported operand type(s) for @
+```
+
+Note the goose typing: the code tests `abc.Sized` and `abc.Iterable`, not
+`isinstance(other, Vector)`. Any list or array works as the right operand, and denying that
+would be needlessly rigid. `zip(..., strict=True)` (3.10+) fails fast on a length mismatch,
+matching Python's conventions.
+
+**Equality and ordering.** Be conservative: equal only to another `Vector`, otherwise
+`NotImplemented` so that Python falls back to identity. This is why `va == (1,2,3)` is `False`,
+just as `[1,2] == (1,2)` is:
+
+```python
+@total_ordering                                 # synthesizes <=, >, >= from __lt__ + __eq__
+class Embedding(Vector):
+    def __eq__(self, other):
+        if isinstance(other, Vector):
+            return len(self) == len(other) and all(a == b for a, b in zip(self, other))
+        return NotImplemented                   # NOT False — let identity fallback decide
+    def __hash__(self):                          # __eq__ wipes inherited hash; restore it (ch12)
+        return hash(tuple(self._c))
+    def __lt__(self, other):                      # order by norm — a domain choice
+        if isinstance(other, Vector):
+            return abs(self) < abs(other)
+        return NotImplemented
+
+a, b = Embedding([3, 4]), Embedding([6, 8])
+print(a == Embedding([3, 4]))   # True
+print(a < b, a <= b, b > a)     # True True True   <- total_ordering filled these in
+print(abs(a))                   # 5.0
+```
+
+`@total_ordering` is the direct counterpart to Java's `Comparable<T>`: define `__eq__` plus one
+ordering method, and get the other three for free. As noted in ch12, the moment you define
+`__eq__`, Python sets `__hash__ = None`, making instances unhashable, so restore it explicitly
+if you need the object in a `set` or `dict`.
+
+**In-place operations.** Do not write `__iadd__` for value types that are effectively
+immutable. With only `__add__`, `+=` already works as `v = v + other`, rebinding to a new object,
+which is what you want for a value:
