@@ -334,3 +334,87 @@ cache the generation keyed by it and replay on retry, exactly like the `POST` id
 above, but now guarding a billable, non-deterministic call. This is also why these endpoints often
 stream the tokens, though streaming and idempotency are independent, so do both.
 
+```python
+from fastapi import APIRouter, Header
+from pydantic import BaseModel
+
+ai = APIRouter(prefix="/v1/generate", tags=["ai"])
+_GEN_CACHE: dict[str, str] = {}          # key → generated text (back with Redis + TTL in prod)
+
+class Prompt(BaseModel):
+    text: str
+
+async def call_model(prompt: str) -> str:               # the costly, non-idempotent call
+    return f"summary of: {prompt[:40]}"                  # stand-in for a real model client
+
+@ai.post("")
+async def generate(body: Prompt, idempotency_key: str | None = Header(default=None)) -> dict:
+    if idempotency_key and (hit := _GEN_CACHE.get(idempotency_key)) is not None:
+        return {"text": hit, "replayed": True}           # retry: same answer, no second bill
+    text = await call_model(body.text)
+    if idempotency_key:
+        _GEN_CACHE[idempotency_key] = text               # cache before returning
+    return {"text": text, "replayed": False}
+```
+
+## Senior reflexes
+
+- The first move when designing an endpoint is to name the resource and pick the verb. If you are
+  tempted by `POST /getCaseList` or `/doSearch`, stop, because that is RPC wearing a REST costume.
+- For status codes: success with a body is `200`; a created thing is `201` with `Location`; success
+  with no body is `204`; the client's fault is a `4xx`; and your fault is a `5xx`. Never return `200`
+  with an error body.
+- For errors, use one `application/problem+json` handler at the app edge rather than ad-hoc error JSON
+  per route, the `@RestControllerAdvice` instinct, which is correct here too.
+- A list endpoint needs pagination now, before the table grows. Use offset for jumpable UIs and cursor
+  for feeds and large data.
+- A nested GraphQL resolver that hits a database is N+1; wrap it in a request-scoped `DataLoader` before
+  it ships.
+- To decide whether something should be GraphQL, ask whether the data is a graph and whether clients
+  are differently shaped. If not, as with simple CRUD, cacheable reads, and file upload, REST is the
+  lower-risk contract.
+
+## Anti-patterns and gotchas
+
+- **RPC verbs in URLs.** Using `POST /v1/createCase` or `GET /v1/cases/search?...` as the only path.
+  Model resources and use HTTP verbs, and reserve verb-shaped paths for genuine actions such as
+  `POST /cases/{id}:close`.
+- **`200 OK` with an error in the body.** This breaks every client, proxy, and retry policy that reads
+  the status line. The status code is the result.
+- **Unpaginated list endpoints.** Returning all rows works in development and melts in production.
+  Paginate from day one, and default and cap `limit`.
+- **Deep offset pagination on big tables.** `OFFSET 1_000_000` scans a million rows. Use keyset or
+  cursor pagination.
+- **Leaking server-owned fields into the request model.** Reusing one model for request and response
+  lets a client set `id`, `status`, or `created_at`. Split the request and response models.
+- **No idempotency on `POST`.** Behind a retrying gateway or queue consumer, duplicates pile up. Honor
+  an `Idempotency-Key`.
+- **GraphQL N+1 with no DataLoader.** A clean-looking nested query fans out into hundreds of database
+  hits. Batch per request, and remember that the loader's `load_fn` must return results per key, in
+  order.
+- **DataLoader created once at module load.** It must be per request, in `context_getter`, or its cache
+  leaks data across requests, which is both a correctness and a security bug.
+- **Unbounded GraphQL queries.** No depth or complexity limit makes a self-service denial-of-service
+  endpoint. Cap it.
+- **Schema or contract drift.** Hand-maintaining an OpenAPI or SDL file separately from code. Generate
+  the contract from types (code-first) or the types from the contract (contract-first), never both by
+  hand.
+
+## Practice
+
+1. **Cursor pagination and problem+json.** Extend the `cases` service with `GET /v1/cases/feed` using
+   keyset pagination on `(created_at, id)`, returning an opaque `next` cursor. Add a `409 Conflict`
+   problem+json response when creating a case whose `title` already exists, with a stable `type` URI.
+   Diff the generated `/openapi.json` before and after in CI.
+
+2. **GraphQL read view and DataLoader.** Expose `CaseNode`, then `documents`, then `entities`, then
+   `relatedCases`, four levels deep. Add a `DataLoader` for `documents` and one for `entities`, both
+   request-scoped through `context_getter`. Log the number of backend calls with and without the
+   loaders for a query over 50 cases, and confirm the count collapses to a constant.
+
+3. **Contract-first flip.** Take the OpenAPI emitted by your FastAPI service, treat it as the source of
+   truth, and regenerate Pydantic models from it with a codegen tool. Write a CI check that fails the
+   build if the hand-written code drifts from the committed specification. Argue in three sentences when
+   this polarity beats code-first for your team.
+
+Next: [28. Security: OAuth2, JWT, OIDC](28-security.md)
