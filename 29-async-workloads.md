@@ -328,3 +328,85 @@ the `task_id` on the `doc_id` so that a re-submit collapses instead of paying fo
 from celery import shared_task
 from anthropic import APITimeoutError, RateLimitError, APIStatusError  # transient LLM failures
 
+@shared_task(
+    bind=True,
+    autoretry_for=(APITimeoutError, RateLimitError, APIStatusError),
+    retry_backoff=True, retry_backoff_max=120, retry_jitter=True, max_retries=5,
+    acks_late=True,
+)
+def extract_contract(self, doc_id: str) -> dict:
+    chunks = chunk_and_retrieve(doc_id)                 # step 1–2 (idempotent on doc_id)
+    entities = call_claude_extract(chunks)              # step 3 — stubbed LLM call (may raise → retry)
+    return validate(entities)                           # step 4; result lands in the backend
+```
+
+```python
+# main.py — dispatch + polling handle
+@app.post("/extractions", status_code=202)              # 202 Accepted = "queued"
+def submit(doc_id: str):
+    extract_contract.apply_async(args=[doc_id], task_id=f"extract:{doc_id}")  # collapses duplicates
+    return {"job_id": f"extract:{doc_id}"}               # client polls /jobs/{id} or subscribes via SSE
+```
+
+---
+
+## Senior reflexes
+
+- When work takes longer than a request should, use a Celery task with `202 Accepted` and a `job_id`.
+  Never block a request on slow work.
+- For a best-effort side effect that is fine to lose on a crash, use `BackgroundTasks`. Anything you
+  would be paged about goes to Celery.
+- Writing `asyncio.create_task` for background work is a smell, because it dies with the worker and has
+  no retry. If it matters, it belongs on a broker.
+- To stream an LLM answer to the browser, use SSE (`StreamingResponse`, `text/event-stream`). Reach for
+  a WebSocket only when the client must also send mid-stream, as with a cancel or an interactive turn.
+- If a job ran twice and double-charged, the task is not idempotent. Key off a business id, because
+  at-least-once delivery is the default, not the exception.
+- Polling `AsyncResult.get()` in the endpoint re-synchronizes the job. Poll `.ready()` or push via SSE
+  instead.
+
+---
+
+## Anti-patterns and gotchas
+
+- **Treating `BackgroundTasks` like `@Async` plus a thread pool.** Spring's executor survives and
+  scales, while FastAPI's background task dies with the worker, has no retry, and shares request
+  capacity. Durable work goes to Celery. The failure is silent data loss on every deploy.
+- **Non-idempotent tasks.** Assuming exactly-once. Brokers are at-least-once, `acks_late` redelivers,
+  and retries re-run. The failure is duplicate emails, double-charges, and corrupted aggregates.
+- **Passing ORM objects or large blobs as task arguments.** Arguments are serialized onto the broker.
+  The failure is serialization errors, bloated messages, and stale snapshots. Pass ids and re-fetch in
+  the worker.
+- **Calling `.get()`, which blocks, inside an async endpoint.** This re-synchronizes the job and pins a
+  worker for its whole duration. The failure is throughput collapse under load. Poll or stream instead.
+- **No `result_expires` or no dead-letter queue.** Results pile up in Redis forever, and poison
+  messages retry-loop endlessly. The failure is memory exhaustion and a worker stuck on one bad
+  message.
+- **A naked `except` swallowing task failures.** Without `autoretry_for` or `max_retries`, a transient
+  blip kills the job permanently and silently. Configure retries with backoff and jitter (ch. 09).
+- **SSE through a proxy that buffers.** A reverse proxy buffering the response defeats streaming, so
+  tokens arrive in one clump at the end. Disable proxy buffering for `text/event-stream`.
+
+---
+
+## Practice
+
+1. **LLM extraction pipeline with Celery.** Build `POST /jobs` that dispatches an `extract_document`
+   task with `autoretry_for=(TimeoutError,)`, exponential backoff, and `max_retries=3`. Make the task
+   idempotent on `doc_id` by using it as the `task_id`. Add `GET /jobs/{id}` polling and a
+   `GET /jobs/{id}/stream` SSE progress channel. Kill the worker mid-task and confirm that `acks_late`
+   redelivers the job to another worker.
+
+2. **Streaming chat, SSE versus WebSocket.** Implement a `/chat/stream` SSE endpoint that streams LLM
+   tokens, then a `/ws/chat` WebSocket version that also accepts a `{"cancel": true}` message mid-stream
+   to stop generation. Compare time to first token and how each handles a client that disconnects
+   mid-response.
+
+3. **Outbox and event fan-out.** After `extract_document` succeeds, write a `document.extracted` row to
+   an `outbox` table in the same database transaction as the result. Add a relay Celery task, or beat
+   job, that ships unpublished outbox rows to a broker. Sketch how a search-indexer consumer and an
+   audit consumer would each read the event, and why a re-readable Kafka log beats a queue here.
+
+---
+
+Next: [30. Testing, Packaging and Observability](30-testing-packaging-observability.md)
