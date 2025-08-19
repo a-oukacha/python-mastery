@@ -236,3 +236,83 @@ with the pad id, copy each sequence into its row, and set the mask:
 import numpy as np
 
 batch = [[101, 7592, 102], [101, 2129, 2024, 2017, 102], [101, 9, 102, 1]]
+pad_id, max_len = 0, max(len(seq) for seq in batch)
+
+ids  = np.full((len(batch), max_len), pad_id, dtype=np.int32)   # (B, T), one packed block
+mask = np.zeros((len(batch), max_len), dtype=np.int32)          # 1 = real token, 0 = pad
+for i, seq in enumerate(batch):
+    ids[i, :len(seq)]  = seq
+    mask[i, :len(seq)] = 1
+
+print(ids.shape, ids.dtype, ids.nbytes)   # (3, 5) int32 60  -> B*T*4 bytes, contiguous
+print(ids)                                # padded rows, ready for the model / GIL-free C ops
+print(mask)                               # the model attends only where mask == 1
+```
+
+A `list[list[int]]` here is a pointer array of pointer arrays of boxed ints (about 28 bytes per int
+plus the pointers), ragged and unvectorizable, whereas the `int32` matrix is one flat `B*T*4`-byte
+buffer you can hand straight to PyTorch or JAX (`torch.from_numpy`) with zero copying. Use the
+smallest dtype the vocabulary allows (`int32` for a vocabulary below 2^31, or even `int16` or `uint8`
+for tiny vocabularies); this saves memory and bandwidth directly.
+
+---
+
+## Senior reflexes
+
+- "N numbers of one type with math on them" is not a `list`. Reach for `np.ndarray`, or `array.array`
+  if you need only storage and I/O with no dependencies.
+- When building a list with an explicit `for` and `append`, first ask whether it is a comprehension.
+  If you are only summing, joining, or any-ing it, make it a generator expression and drop the list
+  entirely.
+- For queue or both-ends work, use `collections.deque`, never `list.pop(0)`, which is O(n) and shifts
+  the whole list every call.
+- When sorting by more than one field, return a tuple from `key`. For a descending numeric field
+  inside a multi-key sort, negate it (`-score`) instead of reaching for `reverse`.
+- When you need a clone, use `a[:]` or `list(a)`, but remember it is shallow, so nested mutables are
+  shared.
+- When about to write `x = mylist.sort()`, stop. `.sort()` returns `None`; you want `sorted(mylist)`.
+
+---
+
+## Anti-patterns and gotchas
+
+- **`[[0] * cols] * rows` for a matrix.** Every row is the same list object, so writing one writes
+  all. The result is silent data corruption in a grid or batch buffer. Fix: `[[0] * cols for _ in
+  range(rows)]`.
+- **Catching `list.sort()`'s return value.** `top = data.sort()` sets `top = None`, and the next line
+  `None.append(...)` fails far from the cause. In-place methods return `None` by convention.
+- **`list.pop(0)` or `list.insert(0, x)` as a queue.** Each is O(n), because the whole array shifts.
+  Under load this is a hidden quadratic cost. Use `deque`.
+- **A `list[float]` on a numeric hot path.** It works in tests but runs out of memory or is 10 to 100
+  times slower in production versus NumPy. The boxing cost is invisible until scale exposes it.
+- **Mutable items in a tuple.** `t = (1, 2, [30, 40]); t[2] += [50, 60]` both mutates the inner list
+  and raises `TypeError`, because augmented assignment is not atomic. Such a tuple is also unhashable
+  and therefore unusable as a dict key. Keep tuples entirely immutable.
+- **Assuming a slice is a view.** `list`, `tuple`, and `str` slices copy, so mutating the slice does
+  not touch the original (and you paid for the copy). NumPy slices are views, the opposite default.
+  Know which sequence you hold.
+- **Reaching for a linked list.** There is no linked list worth using. The answer is `list` or
+  `deque`.
+
+---
+
+## Practice
+
+1. **Batch builder (ML).** Write `build_batch(vectors, dim)` that takes an iterable of equal-length
+   float sequences and returns a single `np.ndarray` of shape `(n, dim)` and dtype `float32`. Then add
+   `l2_normalize(batch)` that normalizes each row using vectorized NumPy (no Python loop). Compare
+   `sys.getsizeof` of the equivalent `list[list[float]]` against the ndarray's `nbytes` for n=1000,
+   dim=768, and quantify the boxing cost.
+
+2. **Rolling context window (NLP).** Implement a bounded token buffer with `collections.deque(maxlen=N)`
+   that ingests a stream of token ids and always holds the last N. Prove that appending past capacity
+   evicts from the front in O(1), then materialize the current window into an `array('q', ...)` ready
+   to hand to a model. Contrast the cost with a `list`-based version using `list.pop(0)`.
+
+3. **Multi-field ranking (microservice).** Given `services = [(name, region, p99_ms, error_rate), ...]`,
+   return the worst 5 by a single `sorted(..., key=...)` call: error rate descending, then p99
+   descending, then name ascending. Do it with a tuple key (no `Comparator`, and no `reverse=True` for
+   the ascending tie-breaker; negate the descending fields instead). Then rewrite the selection as a
+   generator expression feeding `heapq.nlargest` and note when that beats a full sort.
+
+Next: [05. Dicts, Sets, and Hashing](05-dicts-sets-hashing.md)
