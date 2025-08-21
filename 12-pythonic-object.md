@@ -234,3 +234,82 @@ class Sentence:
     def __init__(self, spans):
         self._spans = tuple(spans)         # copy + freeze on the way IN
     @property
+    def spans(self) -> tuple:
+        return self._spans                 # tuple is immutable -> safe to hand OUT, no copy needed
+```
+
+---
+
+## Tiered notes
+
+**Senior developer.** Build the key fields into one `_key()` tuple and route `__eq__`, `__hash__`, and ordering through it. One source of truth means you cannot forget a field in `hashCode`, the bug that haunts hand-written Java value objects. And always return `NotImplemented` rather than `False` from `__eq__` for foreign types; that is what makes mixed-type comparison and operator reflection work (ch. 16).
+
+**Operations and platform.** `__slots__` is a useful lever in data-heavy services such as NLP token streams, ML feature rows, and event objects. Millions of small objects with `__dict__` will quietly dominate your pod's memory and trip OOMKilled before CPU is the issue. Measure with `tracemalloc` or `pympler`, then add `__slots__` to the hot value type. Also keep `__repr__` log-safe: do not dump a 4 KB document into the repr of a `Span`. Truncate large fields, because that repr ends up in every exception traceback and structured log.
+
+**Architecture.** A hand-rolled value object is the right call when you need behavior a generated one cannot express, such as custom `__hash__`/`__eq__` semantics, validation invariants, a format mini-language, computed properties, or strict `__slots__` memory control. For the plain "carry four fields with value equality" case, `@dataclass(frozen=True, slots=True)` (ch. 13) generates all of this correctly and is what you should reach for first. Know the manual version so you recognize what the generator emits, and so you can override one piece without abandoning the rest.
+
+**Applied to ML and LLM systems.** In a RAG pipeline, make your `Chunk` and `Embedding` value objects frozen and hashable so they drop straight into a `set` for deduplication and also serve as a key for an embedding cache. Both uses depend on the `__eq__`/`__hash__` contract above. `@dataclass(frozen=True, slots=True)` generates both for you. Pair it with a content-derived id (a sha256 over the fields) so the same chunk has the same identity across runs, processes, and a Redis cache:
+
+```python
+from dataclasses import dataclass
+from functools import lru_cache
+from hashlib import sha256
+
+@dataclass(frozen=True, slots=True)            # frozen -> __hash__ generated; slots -> compact
+class Chunk:
+    doc_id: str
+    text: str
+    page: int = 0
+
+    @property
+    def id(self) -> str:                       # content-derived & stable across runs/processes
+        return sha256(f"{self.doc_id}|{self.page}|{self.text}".encode()).hexdigest()[:16]
+
+@lru_cache(maxsize=10_000)                      # the Chunk IS the cache key — no manual key string
+def embed(chunk: Chunk) -> tuple[float, ...]:
+    return (float(len(chunk.text)),)           # stand-in for a real model.embed() call
+
+raw = ["RAG joins retrieval to generation.", "RAG joins retrieval to generation."]
+chunks = {Chunk("doc-1", t, page=i) for i, t in enumerate(raw)}   # set dedup via __hash__/__eq__
+embed(next(iter(chunks)))                       # second identical call is a free cache hit
+```
+
+The same property, value-identity on immutable content, is what lets you deduplicate retrieved chunks, memoize expensive embedding calls, and detect whether you have already indexed something, all without a single hand-written key string. Reach for `eq=False` or `unsafe_hash` only if id-based identity is wrong here.
+
+---
+
+## Senior reflexes
+
+- When writing a class that represents a value, first ask whether it is `@dataclass(frozen=True, slots=True)` (ch. 13). Hand-roll only when you need custom dunder semantics.
+- When you define `__eq__`, immediately ask whether the object is hashable. If it should live in a set or be a dict key, define `__hash__` in the same edit, or you have shipped a silent regression.
+- Reach for `@classmethod from_x` for every alternative constructor (`from_dict`, `from_match`, `from_bytes`). It is the Pythonic static factory and it is subclass-correct.
+- If a static method never touches `cls`, ask whether it should be a module-level function. It usually should.
+- Hashable means frozen. The moment you make something hashable, treat its value fields as immutable: read-only properties, `__slots__`, and no setters.
+- `__repr__` is for the next engineer reading a traceback. Make it reconstruct the constructor call, because that is what shows up in tracebacks.
+
+---
+
+## Anti-patterns and gotchas
+
+- **`__eq__` without `__hash__`.** The signature trap. Python sets `__hash__ = None`, the object becomes unhashable, and it silently disappears from sets and dict keys. Always pair them.
+- **`__hash__` and `__eq__` using different fields.** This breaks `a==b` implies `hash(a)==hash(b)`; equal objects land in different buckets and lookups miss. Route both through one `_key()` tuple.
+- **Hashing a mutable object.** If a field can change after construction, `hash()` changes too and the object is lost in its own set. Hashable implies effectively immutable.
+- **`return False` for unknown types in `__eq__`.** This kills operator reflection and breaks symmetry. Return `NotImplemented`.
+- **Treating `_x` or `__x` as Java `private`.** Neither is enforced. `_x` means "please do not"; `__x` is name-mangled (`_Cls__x`) to avoid subclass collisions, not to hide, and it complicates debugging and serialization. Default to a single `_x`; reserve `__x` for real name clashes in inheritance.
+- **Implementing only `__str__`.** No `__repr__` means a useless `[<__main__.Span object at 0x...>]` in lists, tracebacks, and the REPL. Implement `__repr__` first.
+- **Adding `__slots__` everywhere out of habit.** It blocks dynamic attributes and `@cached_property`, and it is only partly inherited. Add it where you have many instances and have measured the win.
+- **Returning your internal mutable field from a getter.** Aliasing breaks immutability. Copy on the way in and on the way out, or store an immutable type such as `tuple`.
+
+---
+
+## Practice
+
+1. **Hashable `Token`.** Build a `Token(text, idx, pos_tag)` value object with `__slots__`, value `__eq__`/`__hash__` via a `_key()` tuple, an eval-able `__repr__`, a user-friendly `__str__`, and a `from_dict` classmethod. Then build a `set` of tokens from a duplicated sentence and assert the count matches distinct `(text, idx)` pairs. Verify that removing `__hash__` makes `set(tokens)` raise.
+
+2. **Format mini-language for `Span`.** Extend `Span.__format__` to support `"iob"` (emit `B-LABEL`/`I-LABEL`/`O` given a flag for whether the span starts an entity) and `"json"` (emit `json.dumps(self.as_dict())`). Make `f"{span:iob}"` and `f"{span:json}"` work, and raise `ValueError` on an unknown spec. Confirm an empty spec still falls back to `__str__`.
+
+3. **Memory measurement.** Create 5,000,000 `Span` instances with and without `__slots__` (two class variants) and measure RSS with `tracemalloc` or by reading `/proc/self/status`. Report the savings ratio, then argue in two sentences whether the `__slots__` constraint (no dynamic attributes) is acceptable for your pipeline, which is the build-versus-buy call ch. 13 makes for you automatically.
+
+---
+
+Next: [13. Data Classes, Named Tuples and Pydantic](13-dataclasses-pydantic.md)
