@@ -104,3 +104,109 @@ also catch the plausible-but-wrong, not just the malformed.
 │  Claude via Anthropic SDK (AsyncAnthropic)  ·  embeddings + self-hosted models on kube-vLLM         │
 │  (companion livret: ../kube-vllm-home/) fronted by a gateway (../llm-architecture-patterns-home/)   │
 └────────────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+Every box cites the chapter that governs it. Read top to bottom: a request crosses the auth boundary,
+is validated into a typed object, flows into a service assembled by DI, fans out to the LLM under
+concurrency control, is validated again at the domain boundary, persists, and then returns or streams.
+
+### 1. The contracts: Pydantic in, Pydantic out (ch.13)
+
+The schema is the integration contract. Define request, response, and the extracted-record shape
+the LLM must produce. `pydantic-settings` carries config the same way Spring's
+`@ConfigurationProperties` does.
+
+```python
+# contracts.py
+from __future__ import annotations
+from decimal import Decimal
+from pydantic import BaseModel, Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="EXTRACTOR_", env_file=".env")
+    model_id: str = "claude-opus-4-8"          # current Claude model (ch.13 / claude-api)
+    max_concurrency: int = 8                    # Semaphore width for LLM fan-out
+    llm_timeout_s: float = 30.0
+    llm_retries: int = 2
+    database_url: str
+    jwt_secret: str
+    jwt_audience: str = "extractor-svc"
+
+
+class ExtractRequest(BaseModel):
+    document_id: str
+    text: str = Field(min_length=1, max_length=200_000)
+    query: str = Field(default="extract all line items")
+
+
+class LineItem(BaseModel):
+    """The typed value we force the model to produce — the boundary contract (ch.03 of patterns)."""
+    description: str
+    quantity: int = Field(ge=1)
+    unit_price: Decimal = Field(ge=0)
+    total: Decimal = Field(ge=0)
+
+    @field_validator("total")
+    @classmethod
+    def total_matches(cls, v: Decimal, info) -> Decimal:
+        # SEMANTIC validation the JSON Schema can't express — the anti-corruption layer.
+        qty, unit = info.data.get("quantity"), info.data.get("unit_price")
+        if qty is not None and unit is not None and v != qty * unit:
+            raise ValueError(f"total {v} != quantity*unit_price {qty * unit}")
+        return v
+
+
+class ExtractResponse(BaseModel):
+    document_id: str
+    items: list[LineItem]
+    chunks_processed: int
+    model_id: str
+```
+
+**Senior developer.** The field validator is the load-bearing line. Strict structured output guarantees shape; this
+guarantees meaning. A model can return `{"quantity": 3, "unit_price": 10, "total": 999}`: valid
+JSON, wrong arithmetic. Spring's `@Valid` plus a custom `ConstraintValidator` is the exact analogue, and
+you would reach for it for the same reason. Never trust an external representation into your domain on
+shape alone.
+
+### 2. The cross-cutting decorator: retry, timeout, metrics (ch.09)
+
+This is Resilience4j's `@Retry` plus `@TimeLimiter` plus Micrometer, done as a Python decorator. It is explicit
+rather than AOP-woven, so you can read exactly what wraps the call.
+
+```python
+# reliability.py
+import asyncio, functools, logging, time
+from typing import Awaitable, Callable, TypeVar
+from prometheus_client import Counter, Histogram
+
+T = TypeVar("T")
+log = logging.getLogger("extractor")
+
+LLM_LATENCY = Histogram("llm_call_seconds", "LLM call latency", ["outcome"])
+LLM_CALLS = Counter("llm_calls_total", "LLM calls", ["outcome"])
+
+
+def reliable(*, timeout_s: float, retries: int) -> Callable[[Callable[..., Awaitable[T]]], Callable[..., Awaitable[T]]]:
+    """Timeout + bounded retry + metrics for an async LLM call (ch.09 decorator, ch.21 timeout)."""
+    def decorator(fn: Callable[..., Awaitable[T]]) -> Callable[..., Awaitable[T]]:
+        @functools.wraps(fn)
+        async def wrapper(*args, **kwargs) -> T:
+            last_exc: Exception | None = None
+            for attempt in range(retries + 1):
+                start = time.perf_counter()
+                try:
+                    async with asyncio.timeout(timeout_s):      # ch.21 — structured timeout
+                        result = await fn(*args, **kwargs)
+                    LLM_LATENCY.labels("ok").observe(time.perf_counter() - start)
+                    LLM_CALLS.labels("ok").inc()
+                    return result
+                except (asyncio.TimeoutError, TransientLLMError) as exc:
+                    LLM_LATENCY.labels("error").observe(time.perf_counter() - start)
+                    LLM_CALLS.labels("error").inc()
+                    last_exc = exc
+                    backoff = min(2 ** attempt, 8) + (0.1 * attempt)  # exp backoff + jitter
+                    log.warning("llm call failed, retrying", extra={
+                        "attempt": attempt, "backoff_s": backoff, "error": str(exc)})
