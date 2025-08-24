@@ -279,3 +279,73 @@ import numpy as np
 
 def run_batch(n: int) -> float:
     big = np.empty((n, 4096), dtype=np.float32)   # ~1.5 GB at n=100_000 — a stray ref pins all of it
+    result = float(big.mean())
+    del big                                       # drop the only reference → refcount 0 → freed
+    gc.collect()                                  # reclaim any cycle holding it too
+    # torch.cuda.empty_cache()                    # GPU: return freed blocks to the driver, not just torch
+    return result
+
+print(run_batch(100_000))   # array is gone before the next batch allocates — flat memory profile
+```
+
+Watch for the closure or list trap: `callbacks.append(lambda: big.sum())` or `cache[key] = big` keeps
+`big` alive past the `del`. If it must persist, store the result, not the tensor.
+
+---
+
+## Senior reflexes
+
+- If a default value is `[]`, `{}`, `set()`, or any object, change it to `=None` plus an
+  in-body `if x is None: x = ...`. This is a reflex, not a judgment call.
+- When two variables change together unexpectedly, suspect aliasing first. Use `a is b` or `id()` to
+  confirm, then copy at the right layer.
+- When storing a caller's list or dict on `self`, use `list(x)` or `dict(x)` unless you intend to mutate
+  theirs. When in doubt, copy.
+- When comparing to a value, use `==`. When comparing to `None` or a sentinel, use `is`. Never use `is` on an int or str.
+- For nested mutable state you need to fork independently, use `copy.deepcopy`, and remember it is not
+  free.
+- For resource cleanup (files, sockets, sessions), use `with` or a context manager, never `__del__`.
+
+---
+
+## Anti-patterns and gotchas
+
+- Mutable default argument (`def f(x, items=[])`). The default is evaluated once at `def` time and
+  shared across calls, so state bleeds and leaks. The fix is the `=None` sentinel. This is the most common
+  Java-developer Python bug.
+- `is` for value comparison (`if x is 256`, `if name is "admin"`). This works by accident via
+  interning and fails silently outside the cached range. The fix is `==`.
+- Assuming `tuple` or `final` means deeply immutable. A tuple or frozen container with a mutable member
+  still mutates through that member (and becomes unhashable). The fix is to make the contents immutable too.
+- Aliasing a caller's collection onto `self` and then mutating it. This violates the principle of least
+  astonishment, because the caller's data changes or disappears. The fix is to copy on ingest.
+- Shallow-copying when you needed a deep copy. `list(x)` looks like isolation but shares inner mutable
+  objects. The fix is `copy.deepcopy` for nested state.
+- Relying on `__del__` for cleanup. It fires at unpredictable times, may not run at all, and breaks
+  on reference cycles. The fix is context managers.
+- Returning the same shared object from repeated calls (the accumulator bug). The corruption
+  is invisible locally and only surfaces under concurrent or interleaved load, the textbook "works on
+  my machine" case.
+
+---
+
+## Practice
+
+1. **Reproduce and fix the accumulator.** Write `build_features(row, acc=[])` exactly as in the
+   broken example, run it across two batches, and show the cross-batch contamination in the output.
+   Then fix it with the `=None` sentinel and prove isolation. Inspect `build_features.__defaults__`
+   before and after the broken version to see the residual state on the function object.
+
+2. **Alias vs copy in a pipeline config.** Build a `FeatureStage` that stores a `columns: list[str]`
+   passed by a caller. Demonstrate (a) the bug when you store the list directly and then `.append`
+   to `self.columns`, and (b) the fix with `list(columns)`. Then make `columns` a default parameter and
+   apply the mutable-default fix too. As a further step, switch `FeatureStage` to a frozen dataclass with
+   `field(default_factory=list)` (ch13) and explain why that makes both bugs impossible.
+
+3. **Identity, interning, and copy depth.** Without running it, predict each result, then verify:
+   `256 is 256`, `257 is 257`, `"py" is "py"`, `("a"*5) is ("a"*5)`, and for
+   `cfg = {"a": [1, 2]}`, whether `copy.copy(cfg)["a"] is cfg["a"]` against
+   `copy.deepcopy(cfg)["a"] is cfg["a"]`. Explain each in terms of identity, interning, and shallow
+   versus deep copy.
+
+Next: [08. Functions as First-Class Objects](08-first-class-functions.md)
