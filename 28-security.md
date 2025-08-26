@@ -150,3 +150,78 @@ oauth2_scheme = OAuth2PasswordBearer(
         "admin": "Tenant administration",
     },
 )
+
+class CurrentUser(BaseModel):
+    username: str
+    scopes: list[str] = []
+
+async def get_current_user(
+    security_scopes: SecurityScopes,
+    token: Annotated[str, Depends(oauth2_scheme)],
+) -> CurrentUser:
+    # WWW-Authenticate echoes the required scopes (RFC 6750)
+    authn = f'Bearer scope="{security_scopes.scope_str}"' if security_scopes.scopes else "Bearer"
+    unauthorized = HTTPException(
+        status.HTTP_401_UNAUTHORIZED, "Could not validate credentials",
+        headers={"WWW-Authenticate": authn},
+    )
+    try:
+        claims = jwt.decode(token, SECRET, algorithms=["HS256"],
+                            audience="llm-gateway", issuer="auth.internal")
+        user = CurrentUser(username=claims["sub"], scopes=claims.get("scope", "").split())
+    except (InvalidTokenError, ValidationError, KeyError):
+        raise unauthorized
+    # AUTHORIZATION: every required scope must be present (403, not 401 — you ARE known)
+    for scope in security_scopes.scopes:
+        if scope not in user.scopes:
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN, f"Missing scope: {scope}",
+                headers={"WWW-Authenticate": authn},
+            )
+    return user
+
+@app.get("/models")
+async def list_models(user: Annotated[CurrentUser, Security(get_current_user, scopes=["models:read"])]):
+    return {"models": ["gpt-x", "claude-y"], "for": user.username}
+
+@app.post("/chat")
+async def chat(user: Annotated[CurrentUser, Security(get_current_user, scopes=["chat:invoke"])]):
+    return {"reply": "...", "user": user.username}
+```
+
+`Security(dep, scopes=[...])` is `Depends` together with a scope declaration. FastAPI aggregates the
+scopes across all `Security` uses in the dependency tree and hands them to `get_current_user` via
+`SecurityScopes`. This is your `@PreAuthorize`, written in plain code.
+
+### Lock down a whole router (the closest thing to a filter chain)
+
+```python
+from fastapi import APIRouter
+
+# every route here requires a valid user; deny-by-default for this subtree
+secure = APIRouter(dependencies=[Depends(get_current_user)])
+```
+
+---
+
+## In practice: securing an LLM gateway with an external IdP via JWKS
+
+In production you do not sign tokens. Keycloak, Auth0, or Entra signs with RS256, which is asymmetric:
+they hold the private key and you only ever see the public key. You fetch their JWKS
+(`.well-known/jwks.json`), pick the key matching the token's `kid`, and verify. Never download a static
+public key, because keys rotate, and JWKS lets you follow rotation automatically (PyJWT caches them).
+
+```python
+import jwt
+from jwt import PyJWKClient, InvalidTokenError
+
+ISSUER = "https://keycloak.corp/realms/prod"
+AUDIENCE = "llm-gateway"
+# OIDC discovery exposes jwks_uri at <issuer>/.well-known/openid-configuration
+jwks = PyJWKClient(f"{ISSUER}/protocol/openid-connect/certs", cache_keys=True)
+
+def verify_external(token: str) -> dict:
+    signing_key = jwks.get_signing_key_from_jwt(token)   # matches kid, fetches/caches JWK
+    return jwt.decode(
+        token, signing_key.key,
+        algorithms=["RS256"],            # PIN to asymmetric — never accept HS256 from an IdP
