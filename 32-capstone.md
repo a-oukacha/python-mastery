@@ -210,3 +210,109 @@ def reliable(*, timeout_s: float, retries: int) -> Callable[[Callable[..., Await
                     backoff = min(2 ** attempt, 8) + (0.1 * attempt)  # exp backoff + jitter
                     log.warning("llm call failed, retrying", extra={
                         "attempt": attempt, "backoff_s": backoff, "error": str(exc)})
+                    if attempt < retries:
+                        await asyncio.sleep(backoff)
+            assert last_exc is not None
+            raise last_exc
+        return wrapper
+    return decorator
+
+
+class TransientLLMError(Exception):
+    """Wraps 429 / 5xx / overloaded — the retryable class. A 4xx or a refusal is NOT this."""
+```
+
+**Reflex.** Retry the transient, never the permanent. For a 429, a 529 overloaded, or a timeout, retry with
+backoff and jitter. For a 400 (bad request), a 401, or a `stop_reason == "refusal"`, do not retry, because the
+same input will fail identically and you will burn budget and latency. This is the Java reflex of
+classifying before you retry, applied directly, with one new permanent class: the refusal.
+
+### 3. The LLM call: structured output and anti-corruption (ch.13)
+
+The bounded core. Force a typed object out of the model, and validate shape and meaning. The Anthropic
+SDK's `AsyncAnthropic` client and `messages.parse()` do the structured-output work.
+
+```python
+# extraction.py
+import anthropic
+from anthropic import AsyncAnthropic
+from contracts import LineItem, Settings
+from reliability import reliable, TransientLLMError
+
+
+class ItemList(anthropic.BaseModel):  # the strict-output schema the API enforces
+    items: list[LineItem]
+
+
+class LLMExtractor:
+    def __init__(self, client: AsyncAnthropic, settings: Settings):
+        self.client, self.s = client, settings
+
+    async def extract_one(self, chunk: str, context: str) -> list[LineItem]:
+        # the decorator is applied at call-construction so per-instance settings flow in
+        return await reliable(timeout_s=self.s.llm_timeout_s, retries=self.s.llm_retries)(
+            self._call
+        )(chunk, context)
+
+    async def _call(self, chunk: str, context: str) -> list[LineItem]:
+        try:
+            resp = await self.client.messages.parse(
+                model=self.s.model_id,
+                max_tokens=4096,
+                system=(
+                    "Extract every line item from the document fragment. "
+                    "Use the retrieved context only to disambiguate. "
+                    "Return nothing for fragments with no line items."
+                ),
+                messages=[{"role": "user",
+                           "content": f"<context>{context}</context>\n<fragment>{chunk}</fragment>"}],
+                output_format=ItemList,          # strict structured output (ch.13)
+            )
+        except anthropic.APIStatusError as exc:
+            if exc.status_code in (429, 529) or exc.status_code >= 500:
+                raise TransientLLMError(str(exc)) from exc   # retryable
+            raise                                            # 4xx → permanent, bubble up
+        # refusal is a permanent stop — don't retry, surface it
+        if resp.stop_reason == "refusal":
+            raise PermissionError(f"model refused: {resp.stop_details}")
+        # resp.parsed_output is a validated ItemList — the field_validator already
+        # ran the SEMANTIC anti-corruption check on every LineItem.total.
+        return resp.parsed_output.items
+```
+
+**Architecture.** There are two validation layers by design: the API guarantees shape (strict output, no parse failures),
+and the Pydantic `field_validator` guarantees meaning (the ACL). Never collapse them. Strict mode cannot
+express "total must equal quantity times unit_price," and a syntactically perfect object can still be
+business-wrong.
+
+### 4. Retrieval: embeddings and cosine top-k (ch.31)
+
+Before extraction, retrieve the most relevant context. A small, dependency-light cosine search over
+embeddings is the retrieval step that turns a blind extraction into a grounded one.
+
+```python
+# retrieval.py
+import numpy as np
+from anthropic import AsyncAnthropic   # or a kube-vLLM-served embedding model
+
+class Retriever:
+    def __init__(self, embed_client, corpus_vecs: np.ndarray, corpus_texts: list[str]):
+        self.embed = embed_client
+        self.vecs = corpus_vecs                      # (N, d), L2-normalized at index time
+        self.texts = corpus_texts
+
+    async def top_k(self, query: str, k: int = 5) -> list[str]:
+        q = await self._embed(query)                 # (d,), normalized
+        scores = self.vecs @ q                        # cosine == dot on normalized vectors (ch.31)
+        idx = np.argpartition(-scores, k)[:k]         # top-k without full sort — O(N)
+        idx = idx[np.argsort(-scores[idx])]           # order the k
+        return [self.texts[i] for i in idx]
+```
+
+**Senior developer.** Cosine similarity is a normalized dot product: normalize once at index time and retrieval is a
+single matrix-vector multiply, vectorized by NumPy (ch.04 mechanical sympathy). `argpartition` gets
+top-k in O(N) instead of sorting all N. This is the ML-pipeline idiom: push the loop into NumPy, never
+write the Python `for` over vectors.
+
+### 5. The service layer and async fan-out (ch.21)
+
