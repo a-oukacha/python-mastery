@@ -149,3 +149,79 @@ class MessageLog:
 
     def __getitem__(self, position):
         return self._messages[position]
+
+    def __eq__(self, other):                # powers ==
+        if not isinstance(other, MessageLog):
+            return NotImplemented           # let the OTHER operand try; don't return False
+        return self._messages == other._messages
+
+    def __bool__(self):                     # powers `if log:` ; default would be "always True"
+        return len(self._messages) > 0      # could just rely on __len__ — see below
+
+    def __contains__(self, role):           # powers `role in log` ; optional optimization
+        return any(m.role == role for m in self._messages)
+```
+
+```python
+a = MessageLog([Message("user", "hi")])
+b = MessageLog([Message("user", "hi")])
+a == b              # True  -> __eq__ (default identity-based == would be False)
+
+if a:               # True  -> __bool__ (or __len__ != 0 if __bool__ absent)
+    ...
+bool(MessageLog())  # False -> empty
+
+"user" in a         # True  -> __contains__ (without it, `in` scans via __iter__/__getitem__)
+```
+
+Truthiness is a protocol with a fallback chain: `bool(x)` tries `__bool__`; if that is absent it tries
+`__len__` (where zero becomes `False`); if both are absent, every instance is truthy. So for a
+collection you often do not write `__bool__` at all, because `__len__` already makes empty logs falsy,
+which is the Pythonic default. Return `NotImplemented` (not `False`, and not raising) from `__eq__`
+for unknown types so Python can try the reflected operation. This is a common Java-developer trap,
+covered fully in ch. 12.
+
+---
+
+## In practice
+
+Consider a `Conversation` type for an LLM gateway. It is the object you pass around the service, and
+because it speaks the data model, every Python developer and the standard library already know how to
+use it.
+
+```python
+from __future__ import annotations
+import collections, json
+
+Message = collections.namedtuple("Message", ["role", "content"])
+
+class Conversation:
+    """A growing chat transcript that behaves like a native sequence of Messages."""
+
+    def __init__(self, system: str | None = None, *, model: str = "claude-opus-4"):
+        self.model = model
+        self._messages: list[Message] = []
+        if system:
+            self._messages.append(Message("system", system))
+
+    # --- mutation (domain API, not part of the data model) ---
+    def add(self, role: str, content: str) -> None:
+        self._messages.append(Message(role, content))
+
+    # --- the data model: this is what makes it "just work" ---
+    def __len__(self) -> int:
+        return len(self._messages)
+
+    def __getitem__(self, i):                      # indexing + slicing + iteration + reversed
+        return self._messages[i]
+
+    def __contains__(self, role: str) -> bool:     # `"system" in convo`
+        return any(m.role == role for m in self._messages)
+
+    def __repr__(self) -> str:
+        return f"Conversation(model={self.model!r}, turns={len(self)})"
+
+    def __str__(self) -> str:
+        return "\n".join(f"{m.role:>9}: {m.content}" for m in self._messages)
+
+    # --- integration helpers built ON TOP of the protocol ---
