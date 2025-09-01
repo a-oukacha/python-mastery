@@ -63,3 +63,68 @@ print(s == b)                  # False  -- Python NEVER compares str to bytes as
 back = b.decode('utf-8')       # decode: bytes -> str
 print(back == s)               # True  -- round trip
 
+# bytes items are ints; a slice is still bytes (a Java-dev surprise)
+print(b[0])                    # 99   (the int for 'c')
+print(b[:1])                   # b'c' (a length-1 bytes, not an int)
+```
+
+```python
+# --- encode/decode errors and how to cope ----------------------------------
+city = 'São Paulo'
+city.encode('utf-8')           # b'S\xc3\xa3o Paulo'  -- UTF-8 handles anything
+# city.encode('ascii')         # UnicodeEncodeError: 'ascii' can't encode '\xe3'
+
+# errors= controls failure behavior (Java: CodingErrorAction.IGNORE/REPLACE)
+print(city.encode('ascii', errors='ignore'))   # b'So Paulo'   <- SILENT data loss
+print(city.encode('ascii', errors='replace'))  # b'S?o Paulo'  <- visible loss
+print(city.encode('ascii', errors='xmlcharrefreplace'))  # b'S&#227;o Paulo' (lossless)
+
+# Decoding the WRONG codec: either an error, or worse, silent garbage (mojibake)
+octets = b'Montr\xe9al'              # 'é' as latin-1 (one byte 0xe9)
+print(octets.decode('cp1252'))      # 'Montréal'  (correct here)
+print(octets.decode('iso8859_7'))   # 'Montrιal'  GREMLINS, no error raised!
+# octets.decode('utf-8')            # UnicodeDecodeError: invalid continuation byte
+print(octets.decode('utf-8', errors='replace'))  # 'Montr�al' (U+FFFD)
+```
+
+You cannot detect an encoding from bytes; you must be told what it is. Legacy 8-bit codecs
+(`latin-1`, `cp1252`) decode any byte stream without error, so guessing wrong gives silent
+mojibake rather than an exception. If a stream truly lacks metadata, `chardet` guesses; it does not know.
+
+```python
+# --- the encoding-defaults cross-platform trap -----------------------------
+# WRONG: relies on the platform/locale default (cp1252 on Windows, UTF-8 on Linux/mac).
+# Same code, different bytes on disk depending on the machine. Classic "works on my laptop".
+with open('out.txt', 'w') as f:        # no encoding= -> locale-dependent!
+    f.write('café')
+
+# RIGHT: always pass encoding= explicitly for text I/O.
+with open('out.txt', 'w', encoding='utf-8') as f:
+    f.write('café')
+with open('out.txt', encoding='utf-8') as f:
+    assert f.read() == 'café'
+
+# Python 3.15 will make UTF-8 the default (PEP 686); until then, be explicit.
+# Force it everywhere now with the env var or flag:  PYTHONUTF8=1  /  python -X utf8
+```
+
+```python
+# --- normalization: "café" can be two different strings --------------------
+from unicodedata import normalize, name, combining
+
+s1 = 'café'                                   # 'é' as ONE code point (U+00E9)
+s2 = 'cafe\N{COMBINING ACUTE ACCENT}'         # 'e' + U+0301 combining accent
+print(s1 == s2)                               # False  -- different code points!
+print(len(s1), len(s2))                       # 4 5    -- different lengths!
+
+# NFC composes (shortest form, what keyboards produce, W3C-recommended for the web)
+# NFD decomposes (base char + separate combining marks)
+print(normalize('NFC', s1) == normalize('NFC', s2))   # True
+print(len(normalize('NFC', s2)))              # 4   -> composed
+print(len(normalize('NFD', s1)))              # 5   -> decomposed
+
+# Compatibility forms (NFKC/NFKD) fold "compatibility" chars — lossy, search/index only
+print(normalize('NFKC', 'µ') == normalize('NFKC', 'μ'))   # True (micro sign -> Greek mu)
+print(normalize('NFKC', '½'))                 # '1⁄2'   (changes meaning/format -> never store)
+print(normalize('NFKC', '４²'))                # '42'    (fullwidth + superscript collapse)
+```
