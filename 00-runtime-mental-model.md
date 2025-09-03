@@ -70,3 +70,76 @@ b = a                     # NOT a copy — a second label on the same list objec
 b.append(4)
 print(a)                  # [1, 2, 3, 4]   — there was only ever one list
 print(a is b)             # True           — same object identity (same id())
+print(id(a) == id(b))     # True
+
+c = [1, 2, 3, 4]
+print(a == c)             # True  — equal value
+print(a is c)             # False — different objects
+```
+
+**3. Dynamic typing: dispatch happens at runtime, every time.**
+
+```python
+def add(x, y):
+    return x + y          # no types declared; `+` dispatches on the runtime types
+
+print(add(1, 2))          # 3        — int.__add__
+print(add("a", "b"))      # "ab"     — str.__add__
+print(add([1], [2]))      # [1, 2]   — list.__add__
+# add(1, "b")  -> TypeError at runtime: unsupported operand type(s)
+```
+
+Type *hints* are documentation for tools (mypy, your IDE, Pydantic), not runtime guards:
+
+```python
+def scale(name: str, factor: int) -> str:
+    return name * factor
+
+print(scale("ab", 3))     # "ababab"
+print(scale(10, "z"))     # "zzzzzzzzzz" — runs fine! Hints are NOT enforced by CPython
+```
+
+**4. Source to bytecode to eval loop.** You can see the bytecode CPython actually walks:
+
+```python
+import dis
+
+def f(n):
+    return n * 2 + 1
+
+dis.dis(f)
+#   LOAD_FAST                n
+#   LOAD_CONST               2
+#   BINARY_OP                5 (*)
+#   LOAD_CONST               1
+#   BINARY_OP                0 (+)
+#   RETURN_VALUE
+```
+
+This stack-based bytecode is interpreted by a C loop on every call. There is no HotSpot watching `f`
+and recompiling the hot path to native code (stock CPython ≤ 3.12). Performance comes from doing less
+work in Python, that is, from vectorizing into NumPy or C rather than from a JIT warming up.
+
+**5. Reference counting and the cyclic collector.** Objects are freed the instant nothing points at
+them. This is deterministic, with no stop-the-world for the common case.
+
+```python
+import sys
+
+data = []
+print(sys.getrefcount(data))   # 2 — `data` + the temporary arg to getrefcount
+ref2 = data
+print(sys.getrefcount(data))   # 3
+del ref2
+print(sys.getrefcount(data))   # 2 — refcount drops; at 0 the object is freed immediately
+```
+
+Reference cycles (`a` points to `b`, `b` points to `a`) cannot reach refcount 0 on their own, so a
+separate generational cyclic GC sweeps them. That is the only GC pause Python has, and it is small.
+Depth, weakrefs, and `__del__` traps are covered in ch. 07.
+
+**6. The GIL.** CPython has a Global Interpreter Lock: a single mutex that ensures only one thread
+executes Python bytecode at a time. It exists because reference counting is not thread-safe without
+it, and it makes single-threaded code fast and C-extension integration simple. The cost is that
+CPU-bound multithreading does not use multiple cores: two threads crunching numbers run concurrently
+but not in parallel. I/O-bound threads are fine, because the GIL is released during blocking I/O, and
