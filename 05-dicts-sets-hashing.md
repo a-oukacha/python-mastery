@@ -68,3 +68,72 @@ config |= {"top_p": 0.9}                                # in-place (like putAll)
 
 ### get, setdefault, and defaultdict: three approaches to a missing key
 
+```python
+from collections import defaultdict
+
+# .get — read with a fallback, NEVER mutates
+counts = {"the": 2}
+counts.get("cat", 0)        # 0  (KeyError-free read)
+
+# .setdefault — read-or-insert in ONE hash lookup (vs Java's two-step contains+put)
+index = {}
+for word, pos in [("the", 1), ("cat", 2), ("the", 5)]:
+    index.setdefault(word, []).append(pos)
+# {'the': [1, 5], 'cat': [2]}
+
+# defaultdict — the factory runs automatically on missing-key ACCESS
+groups = defaultdict(list)
+groups["nouns"].append("cat")     # key created on the fly, no KeyError
+# defaultdict(int) is the manual Counter; c[k] += 1 just works from 0
+```
+
+Note that `defaultdict` inserts on read. `dd["typo"]` creates `"typo"` with an empty value simply by
+accessing it. If you only want to read, use `.get` or `dict(dd)`. This is the Python equivalent of
+`computeIfAbsent` firing when you did not intend it to.
+
+### __missing__: customise the miss on a dict subclass
+
+```python
+class StrKeyDict(dict):
+    """Look keys up as strings: d[1] finds d['1']."""
+    def __missing__(self, key):
+        if isinstance(key, str):     # the isinstance guard prevents infinite recursion
+            raise KeyError(key)
+        return self[str(key)]
+
+d = StrKeyDict({"1": "one", "2": "two"})
+d[1]          # 'one'  — __missing__ coerced int->str
+```
+
+`__missing__` is only invoked by `d[k]` (via `__getitem__`); `.get` and `in` do not trigger it
+unless you override them too. This inconsistency in the standard library is a genuine source of surprise (Fluent Python ch3).
+
+### The hashable contract: the direct Java parallel
+
+```python
+# Hashable: stable __hash__ for life + __eq__. Equal objects MUST hash equal.
+hash((1, 2, (3, 4)))          # ok: tuple of hashables
+# hash((1, 2, [3, 4]))        # TypeError: unhashable type: 'list'
+
+# You almost never write this by hand — frozen dataclasses generate it correctly:
+from dataclasses import dataclass
+
+@dataclass(frozen=True)        # frozen => __hash__ + __eq__ auto-generated, immutable
+class TokenSpan:
+    doc_id: str
+    start: int
+    end: int
+
+seen = {TokenSpan("d1", 0, 3), TokenSpan("d1", 0, 3)}
+len(seen)                      # 1 — value equality + matching hash => dedup works
+```
+
+The contract is identical to Java's: if `a == b` then `hash(a) == hash(b)`, and the hash must not
+change while the object is a key. Break it, by mutating a key after insertion or by writing `__eq__` without a
+matching `__hash__`, and lookups fail silently. This is the same failure as the Java `equals`-without-`hashCode` case.
+Implementing this by hand is covered in ch12; the data-model `__dunder__` machinery is covered in ch03.
+
+### Sets and the algebra
+
+```python
+a = {"the", "cat", "sat"}
