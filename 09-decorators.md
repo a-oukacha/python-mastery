@@ -85,3 +85,89 @@ runtime distinction that Fluent Python emphasizes in "When Python Executes Decor
 
 Most real decorators define an inner function and return it, replacing the original. The inner
 function reaches outward to the enclosing scope, which is a closure (ch08 on first-class
+functions covers the scope rules):
+
+```python
+import functools, time
+
+def timed(func):
+    @functools.wraps(func)          # <-- preserve identity; see below
+    def wrapper(*args, **kwargs):
+        t0 = time.perf_counter()
+        result = func(*args, **kwargs)   # `func` is a free variable, captured by closure
+        elapsed = time.perf_counter() - t0
+        print(f"[{elapsed*1000:.2f}ms] {func.__name__}")
+        return result
+    return wrapper
+
+@timed
+def embed(text: str) -> list[float]:
+    time.sleep(0.05)
+    return [0.1, 0.2, 0.3]
+
+embed("hello")        # [50.12ms] embed
+```
+
+`wrapper` closes over `func`. After `embed = timed(embed)`, the name `embed` points at `wrapper`,
+and `wrapper` remembers the original via its closure cell (`embed.__wrapped__` even hands it back).
+
+### 3. Why `functools.wraps` is mandatory
+
+Without it, your wrapper masks the wrapped function's identity: its `__name__`, `__doc__`,
+`__module__`, signature, and type hints. That breaks logging, `help()`, OpenAPI generation (FastAPI
+reads the signature), and test reporting.
+
+```python
+def timed_bad(func):
+    def wrapper(*args, **kwargs):
+        return func(*args, **kwargs)
+    return wrapper                       # NO @wraps
+
+@timed_bad
+def health(): ...
+
+print(health.__name__)    # 'wrapper'  -- identity lost
+```
+
+`@functools.wraps(func)` copies the relevant attributes from `func` onto `wrapper` (and sets
+`__wrapped__`). Treat it as mandatory boilerplate, comparable to `@Override` discipline in Java.
+
+### 4. Parametrized decorators: the three-level nest
+
+To pass arguments you build a decorator factory: a function that takes the parameters and returns a
+decorator (Fluent Python, "Parameterized Decorators"). That is three nested levels:
+
+```python
+import functools, time, random
+
+def retry(max_attempts: int = 3, base_delay: float = 0.2,
+          exceptions: tuple[type[Exception], ...] = (Exception,)):
+    def decorator(func):                              # level 2: the actual decorator
+        @functools.wraps(func)
+        def wrapper(*args, **kwargs):                 # level 3: the runtime wrapper
+            for attempt in range(1, max_attempts + 1):
+                try:
+                    return func(*args, **kwargs)
+                except exceptions as exc:
+                    if attempt == max_attempts:
+                        raise
+                    delay = base_delay * 2 ** (attempt - 1)   # exponential backoff
+                    print(f"  attempt {attempt} failed ({exc}); retrying in {delay:.2f}s")
+                    time.sleep(delay)
+        return wrapper
+    return decorator                                  # level 1 returns level 2
+
+@retry(max_attempts=4, base_delay=0.1, exceptions=(ConnectionError,))
+def flaky_call():
+    if random.random() < 0.7:
+        raise ConnectionError("upstream timeout")
+    return {"ok": True}
+```
+
+`@retry(max_attempts=4, ...)` calls `retry` at import, which returns `decorator`, which is then
+applied to `flaky_call`. Mind the trap: `@retry` without parentheses passes `flaky_call` as
+`max_attempts`, a common bug. With a factory you must call it: `@retry()`.
+
+### 5. Stacking order: bottom-up application, top-down execution
+
+```python
