@@ -207,3 +207,73 @@ if you need the object in a `set` or `dict`.
 **In-place operations.** Do not write `__iadd__` for value types that are effectively
 immutable. With only `__add__`, `+=` already works as `v = v + other`, rebinding to a new object,
 which is what you want for a value:
+
+```python
+v = Vector([1, 2, 3]); alias = v
+v += Vector([4, 5, 6])     # new object: v -> Vector([5.0, 7.0, 9.0])
+print(alias)               # Vector([1.0, 2.0, 3.0])  -- original untouched
+```
+
+## In practice
+
+Consider an ML feature service computing cosine similarity between query and document
+embeddings. The operator-rich style makes the formula read like the textbook:
+
+```python
+def cosine_similarity(q: Vector, d: Vector) -> float:
+    denom = abs(q) * abs(d)          # |q| * |d|  -- __abs__ then float __mul__
+    return (q @ d) / denom if denom else 0.0     # dot product over norms
+
+query = Embedding([0.12, 0.88, 0.47])
+docs  = [Embedding([0.10, 0.90, 0.50]), Embedding([0.99, 0.01, 0.10])]
+ranked = sorted(docs, key=lambda d: cosine_similarity(query, d), reverse=True)
+```
+
+`(q @ d) / (abs(q) * abs(d))` is cosine similarity, written exactly as the math, with no
+`.dot()`, `.norm()`, or `.divide()` noise. That readability is what NumPy productized: `q @ d`
+and `np.linalg.norm(q)` over n-dimensional arrays, in optimized C.
+
+**The build-versus-buy call.** Write your own operator-rich type only for a small, fixed,
+domain-meaningful value object where the operators clarify intent and the data is tiny. Once you
+have real arrays, real batches, or performance pressure, use NumPy: a pure-Python `@` is O(n)
+interpreted-loop slow, while `np.ndarray.__matmul__` is BLAS-backed and vectorized over millions
+of elements (ch04). The lesson of this chapter is not to build your own Vector for production. It
+is to understand the dunders so that NumPy's API is no longer opaque and you can debug it.
+
+```python
+import numpy as np
+Q = np.array([0.12, 0.88, 0.47])
+D = np.array([[0.10, 0.90, 0.50], [0.99, 0.01, 0.10]])
+sims = (D @ Q) / (np.linalg.norm(D, axis=1) * np.linalg.norm(Q))  # whole batch at once
+```
+
+## Tiered notes
+
+**Senior developer.** Always return `NotImplemented` (the singleton), never `False` and never a
+raised exception, when an infix or comparison dunder does not recognize an operand type.
+Returning `False` from `__eq__` is incorrect; returning `NotImplemented` lets dispatch try the
+other operand and only then fall back to identity. Infix and unary operators must be pure: build
+a new object and never mutate `self`.
+
+**Operations and platform.** Operator-rich pure-Python types are a quiet performance trap in hot
+paths, since each `a @ b` is an interpreted generator loop. If a profiler points at your
+`Vector.__matmul__` under load, that is the signal to move the math into NumPy (vectorized, and
+releasing the GIL during BLAS calls) or push it to the model server. Do not micro-optimize the
+dunder; change the substrate.
+
+**Architecture.** Overloaded operators are an API contract. `==` must stay consistent with
+`__hash__` (equal objects, equal hashes, ch12) or you corrupt `set` and `dict` membership.
+`@total_ordering` must rest on a total order, or `sorted()` produces nonsense. Treat the operator
+set on a domain type the way you would treat `equals`/`hashCode`/`compareTo` contracts in Java,
+except that here a violation fails silently (wrong deduplication, wrong ranking) rather than at
+compile time.
+
+**Applied to ML and LLM systems.** `@` (matmul) is the embedding and attention operator, so
+semantic search is one matmul rather than a custom `Vector` class. Normalize the corpus matrix
+`E` and query `q` once, then `E @ q` gives every cosine similarity in a single vectorized
+operation, with no Python loop and no dunders of your own. This is why you rarely write your own
+vector type for retrieval: NumPy's `@` is already the dot product, BLAS-backed and batched over
+the whole corpus.
+
+```python
+import numpy as np
