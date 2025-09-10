@@ -215,3 +215,75 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 def fetch_doc(doc_id: int) -> str:
+    time.sleep(0.3)                 # network round-trip to S3 / vector DB — releases the GIL
+    return f"document-{doc_id}-body"
+
+if __name__ == "__main__":
+    ids = list(range(100))
+    t0 = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=32) as pool:    # threads ARE the right call here
+        docs = list(pool.map(fetch_doc, ids))
+    print(f"fetch 100 docs, 32 threads: {time.perf_counter() - t0:.2f}s")  # ~1s, not 30s
+```
+
+**The pipeline rule of thumb.** I/O stages use threads (or asyncio at high fan-out, ch. 21); CPU
+stages use processes. The important caveat is that if your CPU stage already runs inside a C
+extension that releases the GIL (NumPy vectorized ops, PyTorch tensor math, tokenizers' Rust
+core), then threads regain parallelism because the heavy loop runs outside the GIL. Vectorize
+first, and reach for processes only when the hot path is genuinely at the Python level.
+
+---
+
+## Tiered notes
+
+**Senior developer.** The diagnostic question is never "should I use threads or processes?" but
+"is this CPU-bound or I/O-bound?" Answer that and the tool follows. A quick test settles it: run
+the workload single-threaded with `top` or `htop` open. Pinned at roughly 100% of one core and
+slow indicates CPU-bound work, so use processes. Mostly idle or waiting indicates I/O-bound work,
+so use threads or asyncio. Measure with `time.perf_counter()` as above before committing to an
+architecture.
+
+**Operations and platform.** The GIL is why the standard Python deployment model is to run N
+worker processes rather than N threads. Gunicorn or Uvicorn `--workers 4`, Celery `--concurrency`,
+and the `WEB_CONCURRENCY` environment variable all exist to get past the GIL by forking processes.
+Size workers to cores for CPU-bound services, and well above core count for I/O-bound ones
+(threads or async). Each process is a full interpreter, so budget RAM accordingly; copy-on-write
+helps on Linux `fork` but not on `spawn`. This is the operational shape of the GIL.
+
+**Architecture.** The GIL pushes Python toward a shared-nothing, process-per-core model, which is
+also the microservices and 12-factor model you already build. Rather than fighting the GIL with
+in-process threading, use horizontal processes and a message queue. For CPU-heavy work, the
+architectural choices are: (1) `multiprocessing` or `ProcessPoolExecutor` within a box, (2)
+pushing the hot loop into a C or Rust extension or NumPy that releases the GIL, or (3) offloading
+to a separate service or job queue entirely. The GIL is a forcing function toward statelessness,
+which has its advantages.
+
+**Applied to ML and LLM systems.** The GIL question maps cleanly onto LLM pipelines. Fanning out N
+calls to an LLM API is I/O-bound, because each call blocks on the network, which releases the GIL,
+so a `ThreadPoolExecutor` overlaps them well, with no asyncio and no processes needed. But local
+tokenization or embedding on CPU is pure-Python, GIL-bound work that threads cannot speed up, and
+that needs `ProcessPoolExecutor`. Pick the executor per stage, not by habit:
+
+```python
+import time
+from concurrent.futures import ThreadPoolExecutor, ProcessPoolExecutor
+
+def call_llm(prompt: str) -> str:           # I/O-bound: network blocks, GIL RELEASED
+    time.sleep(0.4)                         # stands in for client.messages.create(...)
+    return f"completion for {prompt!r}"
+
+def local_tokenize(text: str) -> int:       # CPU-bound: pure Python, holds the GIL
+    return sum(len(w) for w in text.split() for _ in range(20_000))
+
+prompts = [f"summarize doc {i}" for i in range(16)]
+
+# Fan out API calls with THREADS — ~16x despite the GIL (the waiting overlaps)
+t0 = time.perf_counter()
+with ThreadPoolExecutor(max_workers=16) as pool:
+    answers = list(pool.map(call_llm, prompts))
+print(f"16 LLM calls, threads: {time.perf_counter() - t0:.2f}s")   # ~0.4s, not 6.4s
+
+# Tokenize locally with PROCESSES — threads here would give zero speedup
+if __name__ == "__main__":
+    with ProcessPoolExecutor(max_workers=4) as pool:
+        sizes = list(pool.map(local_tokenize, [a for a in answers]))
