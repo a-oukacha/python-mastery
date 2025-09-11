@@ -73,3 +73,77 @@ try:
 except KeyError:
     timeout = 10
 
+# Idiomatic shortcut for *this* exact case — dict.get with a default:
+timeout = config.get("timeout", 10)
+```
+
+EAFP is most useful when looking first is awkward or impossible, as with duck typing, file I/O, and
+parsing:
+
+```python
+def parse_port(raw: str | int) -> int:
+    """Accept anything int-ish. Don't type-check up front — just try to coerce."""
+    try:
+        return int(raw)                       # works for "8080", 8080, "  80 "
+    except (ValueError, TypeError):
+        raise ValueError(f"not a port: {raw!r}") from None  # 'from None' hides the noisy chain
+
+>>> parse_port("8080"), parse_port(80)
+(8080, 80)
+```
+
+**Catch narrow, not `except Exception:`.** The Zen says "Errors should never pass silently." A bare
+`except:` swallows `KeyboardInterrupt` and genuine bugs alike. Name the exception you expect.
+
+### Truthiness: emptiness is falsy
+
+```python
+items: list[str] = []
+
+if not items:           # ✅ Pythonic: empty list is falsy
+    print("nothing to process")
+
+if len(items) == 0:     # ❌ noise — works, but reviewers will flag it
+    ...
+
+# Falsy values: None, False, 0, 0.0, "", [], {}, set(), and any __len__()==0 / __bool__()==False
+for sentinel in (None, 0, "", [], {}, set()):
+    assert not sentinel
+
+# ⚠️ The one trap: distinguishing "absent" from "empty/zero". Use 'is None' explicitly.
+def page(limit: int | None):
+    if limit is None:   # ✅ caller passed nothing
+        limit = 100
+    if not limit:       # ❌ BUG: limit=0 ("return none") would be silently overwritten to 100
+        limit = 100
+```
+
+### Comprehensions: the built-in Stream API
+
+```python
+nums = [1, 2, 3, 4, 5, 6]
+
+squares      = [n * n for n in nums]              # list  — .map
+evens        = [n for n in nums if n % 2 == 0]    # list  — .filter
+square_by_n  = {n: n * n for n in nums}           # dict comprehension
+distinct_mod = {n % 3 for n in nums}              # set comprehension
+lazy_squares = (n * n for n in nums)              # GENERATOR — lazy stream, ch17
+```
+
+Comprehensions read left-to-right as a sentence: "square n, for each n in nums, if n is even." The
+generator form `(...)` is the lazy `Stream` equivalent; it never materializes the full list, so it is
+what you reach for over large or infinite sources (ch17). As a rule of thumb, if a comprehension needs
+a second `for`, an `if`, and a transform, it has exceeded the readability budget, so write a loop.
+
+### Unpacking, swapping, and the star
+
+```python
+lat, lon = (40.7, -74.0)              # tuple unpacking
+a, b = b, a                           # swap — no temp variable
+first, *rest = [1, 2, 3, 4]           # → first=1, rest=[2, 3, 4]; star captures the remainder
+head, *_, tail = [1, 2, 3, 4, 5]      # → head=1, tail=5; '_' = "don't care about the middle"
+
+# Unpacking in a loop (e.g. dict.items()) — no .getKey()/.getValue() ceremony
+for code, rate in {"eur": 1.0, "usd": 1.08}.items():
+    print(f"{code.upper()}: {rate}")
+```
