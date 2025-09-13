@@ -171,3 +171,90 @@ applied to `flaky_call`. Mind the trap: `@retry` without parentheses passes `fla
 ### 5. Stacking order: bottom-up application, top-down execution
 
 ```python
+@timed
+@retry(max_attempts=3)
+def fetch(): ...
+
+# desugars to:  fetch = timed(retry(max_attempts=3)(fetch))
+```
+
+Decorators apply bottom-up, innermost first: `retry` wraps `fetch`, then `timed` wraps that.
+At call time execution flows top-down: `timed`'s timer starts, then `retry`'s loop runs, then
+`fetch`. So `timed` measures the total time including all retries. Swap them and `timed` measures
+a single attempt. Order is a design decision, like Spring's `@Order` on AOP advice, but it is explicit
+and positional.
+
+### 6. Class-based decorators
+
+A class whose instances are callable (`__call__`) is also a valid decorator. This is useful when the
+decorator needs state, such as a call counter or a circuit breaker:
+
+```python
+class CountCalls:
+    def __init__(self, func):
+        functools.update_wrapper(self, func)   # the class-based equivalent of @wraps
+        self.func = func
+        self.count = 0
+
+    def __call__(self, *args, **kwargs):
+        self.count += 1
+        print(f"  {self.func.__name__} called {self.count}x")
+        return self.func(*args, **kwargs)
+
+@CountCalls
+def ping(): return "pong"
+
+ping(); ping()        # ping called 1x / ping called 2x
+print(ping.count)     # 2  -- state lives on the instance
+```
+
+### 7. Stdlib decorators you'll actually reach for
+
+```python
+from functools import cache, lru_cache, singledispatch, cached_property
+
+@cache                         # unbounded memoization (3.9+); equivalent to lru_cache(maxsize=None)
+def factorial(n: int) -> int:
+    return 1 if n < 2 else n * factorial(n - 1)
+
+@lru_cache(maxsize=2**14)      # bounded — evicts least-recently-used; safe for long-lived services
+def tokenize(text: str) -> tuple[str, ...]:
+    return tuple(text.lower().split())
+
+@singledispatch                # type-based dispatch — the Pythonic alternative to method overloading
+def serialize(value) -> str:
+    raise TypeError(f"no serializer for {type(value)}")
+
+@serialize.register
+def _(value: int) -> str: return f"int:{value}"
+
+@serialize.register
+def _(value: list) -> str: return "list:" + ",".join(serialize(v) for v in value)
+
+serialize(42)        # 'int:42'
+serialize([1, 2])    # 'list:int:1,int:2'
+```
+
+`@property` (and `@cached_property`) turn a method into a managed attribute. This is a preview of
+ch22 on property and descriptors, where the descriptor protocol behind them is unpacked.
+
+## In practice
+
+A microservice route that calls an LLM is a natural place to stack cross-cutting concerns such as
+retries, timeouts, caching, and metrics, the same concerns Spring would weave with `@Retryable`,
+`@Cacheable`, and Micrometer's `@Timed`. In Python you compose them as decorators, and because they are
+plain functions you control them completely.
+
+```python
+import functools, time
+from collections import defaultdict
+
+# --- a metrics registry, populated at import via a registration decorator ---
+METRICS: dict[str, dict] = defaultdict(lambda: {"count": 0, "total_ms": 0.0, "errors": 0})
+
+def metered(func):
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        m = METRICS[func.__name__]
+        m["count"] += 1
+        t0 = time.perf_counter()
