@@ -259,3 +259,90 @@ print(dispatch({"name": "get_weather", "args": {"city": "Lyon"}}))
 print(dispatch({"name": "sum_numbers", "args": {"values": [1, 2, 3]}}))
 ```
 
+**Functions as strategies.** A retry policy is behavior, so pass it as a callable, with no `RetryStrategy`
+interface and no subclassing:
+
+```python
+def call_with_retry(fn: ToolFn, *args, should_retry: Callable[[Exception], bool], tries: int = 3):
+    for attempt in range(1, tries + 1):
+        try:
+            return fn(*args)
+        except Exception as exc:
+            if attempt == tries or not should_retry(exc):
+                raise
+
+is_transient = lambda e: isinstance(e, (TimeoutError, ConnectionError))   # the strategy, as a value
+# call_with_retry(model.complete, prompt, should_retry=is_transient)
+```
+
+**A configured callable as a handler.** When a callback needs both configuration and state, such as a token
+budget enforced across every model call, reach for `__call__` rather than a closure. It is introspectable,
+testable, and carries its config explicitly:
+
+```python
+@dataclass
+class BudgetedHandler:
+    """A pluggable callback that meters token spend across calls — a callable with state."""
+    max_tokens: int
+    spent: int = field(default=0)
+
+    def __call__(self, prompt: str, model_fn: ToolFn) -> str:
+        cost = len(prompt.split())               # toy estimate
+        if self.spent + cost > self.max_tokens:
+            raise RuntimeError(f"budget exceeded: {self.spent}+{cost} > {self.max_tokens}")
+        self.spent += cost
+        return model_fn(prompt)
+
+handler = BudgetedHandler(max_tokens=10)          # configured once
+fake_model = partial(str.format, "answer to: {}") # a model stub via partial
+print(handler("explain first class functions", fake_model))
+print(f"spent={handler.spent}")                   # state persists on the instance
+```
+
+The registry, the strategy callback, and the callable handler are the same idea applied three ways:
+behavior is a value you store, pass, and configure. In Java each would be an interface, an
+implementation class, and DI wiring; in Python it is a dict, a parameter, and a dataclass with
+`__call__`.
+
+---
+
+## Tiered notes
+
+**Senior developer.** Prefer a comprehension over `map`/`filter` with `lambda`; it reads better and
+skips the lambda. Keep `map`/`filter` for when you already have a named function (`map(json.loads,
+lines)`). Reach for `operator` (`itemgetter`, `attrgetter`, `methodcaller`, `mul`, `add`) before
+writing a one-trick lambda; `key=itemgetter(1)` says "sort by field 1" more clearly than `key=lambda r:
+r[1]`. Know the difference between bound and unbound: `obj.method` is a bound method (a callable carrying `self`) you
+can drop straight into a registry, while `Cls.method` is the plain function.
+
+**Operations and platform.** A `partial` keeps `.func`, `.args`, and `.keywords`, which makes it debuggable and
+picklable for multiprocessing in a way a `lambda` is not. Lambdas and local closures cannot be
+pickled, which silently breaks `ProcessPoolExecutor` and Celery task arguments. For an ML or batch pipeline
+that fans work across processes, build per-worker callables with `partial(process, config=cfg)`, never
+with a closure. Callable instances pickle fine if their attributes do, which is another reason to
+prefer `__call__` over a closure for stateful handlers crossing a process boundary.
+
+**Architecture.** The registry-of-callables is the Strategy pattern and a command
+dispatch table with the ceremony removed. Where Java reaches for a `Map<String, Handler>` plus an
+interface plus Spring `@Component` scanning, Python uses a module-level dict and a decorator. The
+trade-off is that you lose compile-time guarantees that every entry conforms (there is no interface to enforce
+arity), so the boundary where model output meets your registry is where you validate the call
+shape (ch. 03's anti-corruption layer). First-class functions make wiring trivial, which is exactly why
+the validation must be deliberate.
+
+**Applied to ML and LLM systems.** LLM tool calling is a registry of callables. The model never runs your
+code; it emits a `tool_use` block (`{"name": ..., "input": {...}}`), you look the name up in a
+`dict[str, Callable]` and call `fn(**block["input"])`, then feed the return value back as the
+`tool_result`. The dict is the contract between model and runtime, with no `if/elif` ladder and no
+`switch`. This is provider-agnostic: the block shape above is what the Anthropic Messages API
+returns in `response.content`, so the same `dispatch` drives a real agent loop unchanged.
+
+```python
+from typing import Any, Callable
+
+TOOLS: dict[str, Callable[..., Any]] = {}            # the registry — name -> callable
+
+def register(name: str) -> Callable[[Callable], Callable]:
+    def wrap(fn: Callable) -> Callable:
+        TOOLS[name] = fn                             # store the function; return it unchanged
+        return fn
