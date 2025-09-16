@@ -146,3 +146,78 @@ class AuditLogger(JsonLogger):             # real inheritance: IS-A, shares impl
 **Senior developer.** The standard library provides ready-made interfaces in `collections.abc`, including `Iterable`, `Sized`, `Container`, `Sequence`, and `Mapping`. Type a parameter as `Iterable[str]` instead of `list[str]` and you accept generators, sets, and tuples. This is the Python equivalent of typing a Java parameter as `Iterable<String>` rather than `ArrayList<String>`: the same instinct, with broader reach.
 
 ---
+
+## In practice: a microservice with `Protocol`-based ports
+
+Consider an order service. The application core should depend on abstractions, not on Postgres, Mongo, or a specific LLM vendor. In Java you would declare interfaces and `@Autowired` the implementations. In Python, define Protocols as your ports, and the adapters conform by shape.
+
+```python
+from typing import Protocol, runtime_checkable
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Order:
+    id: str
+    customer: str
+    total_cents: int
+
+# ---- PORTS: defined by shape, no implementation, no base class to extend ----
+class Repository(Protocol):
+    def get(self, id: str) -> Order | None: ...
+    def save(self, order: Order) -> None: ...
+
+@runtime_checkable
+class LLMClient(Protocol):
+    def complete(self, prompt: str, *, max_tokens: int = 256) -> str: ...
+
+# ---- ADAPTERS: neither imports nor subclasses Repository. They just MATCH. ----
+class SqlRepo:
+    def __init__(self, dsn: str) -> None: self._dsn = dsn; self._rows: dict[str, Order] = {}
+    def get(self, id: str) -> Order | None: return self._rows.get(id)
+    def save(self, order: Order) -> None: self._rows[order.id] = order
+
+class MongoRepo:
+    def __init__(self, uri: str) -> None: self._uri = uri; self._docs: dict[str, Order] = {}
+    def get(self, id: str) -> Order | None: return self._docs.get(id)
+    def save(self, order: Order) -> None: self._docs[order.id] = order
+
+# ---- The application core depends only on the Protocols (dependency inversion) ----
+class OrderService:
+    def __init__(self, repo: Repository, llm: LLMClient) -> None:
+        self._repo = repo                 # mypy enforces: any arg must match Repository's shape
+        self._llm = llm
+
+    def summarize(self, order_id: str) -> str:
+        order = self._repo.get(order_id)
+        if order is None:
+            raise KeyError(order_id)
+        prompt = f"Summarize order {order.id}: €{order.total_cents/100:.2f} for {order.customer}"
+        return self._llm.complete(prompt, max_tokens=64)
+
+# ---- Injection: SQL in prod, Mongo elsewhere, a FAKE in tests — all conform structurally ----
+class FakeLLM:                            # a test double: zero ceremony, no base class
+    def complete(self, prompt: str, *, max_tokens: int = 256) -> str:
+        return "FAKE SUMMARY"
+
+repo = SqlRepo("postgres://...")
+repo.save(Order("o-1", "Ayman", 4200))
+svc = OrderService(repo, FakeLLM())
+print(svc.summarize("o-1"))              # FAKE SUMMARY
+print(isinstance(FakeLLM(), LLMClient))  # True — @runtime_checkable smoke-test in a unit test
+```
+
+Compare the Java version: `SqlRepo`, `MongoRepo`, and your Mockito fake would each need `implements Repository`. Here, none of them know `Repository` exists. The port lives in the core, and the adapters are coupled to nothing. This is hexagonal architecture with the coupling cost removed, and it is why `Protocol` is the natural fit for dependency injection (ch25): wire concrete classes at the composition root, and the type checker proves each one fits the port.
+
+**Operations and platform.** A `Protocol` is the cleanest seam for contract tests. Write one `pytest` suite parametrized over `[SqlRepo(), MongoRepo(), FakeRepo()]` that asserts the round-trip behavior. Every adapter, including third-party ones, runs the same contract, and CI catches the day a driver upgrade changes the behavior of `save()`. The Protocol names the contract; the shared test verifies it.
+
+---
+
+## Tiered notes
+
+**Senior developer.** Default to duck typing for internal glue, and reach for `Protocol` the moment an interface crosses a module or team boundary or you want mypy to police it. Keep Protocols small, one or two methods (`SupportsClose`, `Repository`), in keeping with Go's idiom of tiny interfaces. A fat Protocol that mirrors a whole class is a smell: it couples consumers to methods they do not use, violating Interface Segregation. As a naming convention, use `Supports*` for capability Protocols and plain role nouns (`Repository`, `LLMClient`) for ports.
+
+**Operations and platform.** Protocols are type-time only; they add no runtime cost and do not appear in stack traces or `__mro__`. That is an advantage: there is no import-time coupling between core and adapters, so your build graph stays a DAG. Run `mypy --strict` (or pyright) in CI, because it is the only thing that enforces structural conformance, since the interpreter will not. Treat a Protocol change like an API change: it can silently break every conforming adapter, and only the type checker will tell you.
+
+**Architecture.** The decision is `Protocol` versus ABC, and it is a real trade-off:
+- `Protocol` gives loose coupling and no shared implementation. It is ideal for ports and for typing code you do not own (a vendor SDK client, a stdlib object). Conformance is structural and retroactive; you can declare that an existing class fits without touching it.
+- ABC is the choice when you need shared implementation (concrete "default" methods every subclass inherits) together with hard enforcement (the class cannot be instantiated until abstract methods are overridden), or when you genuinely need reliable `isinstance` for dispatch. ABCs create nominal coupling, because subclasses import the base.
