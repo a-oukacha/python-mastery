@@ -258,3 +258,89 @@ def metered(func):
         m = METRICS[func.__name__]
         m["count"] += 1
         t0 = time.perf_counter()
+        try:
+            return func(*args, **kwargs)
+        except Exception:
+            m["errors"] += 1
+            raise
+        finally:
+            m["total_ms"] += (time.perf_counter() - t0) * 1000
+    return wrapper
+
+def retry(max_attempts=3, base_delay=0.2, exceptions=(Exception,)):
+    def decorator(func):
+        @functools.wraps(func)
+        def wrapper(*args, **kwargs):
+            for attempt in range(1, max_attempts + 1):
+                try:
+                    return func(*args, **kwargs)
+                except exceptions:
+                    if attempt == max_attempts:
+                        raise
+                    time.sleep(base_delay * 2 ** (attempt - 1))
+        return wrapper
+    return decorator
+
+# --- the wrapped LLM call: metrics OUTSIDE, retry INSIDE ---
+@metered                                          # measures total wall-clock incl. retries
+@retry(max_attempts=3, exceptions=(TimeoutError, ConnectionError))
+@functools.lru_cache(maxsize=1024)                # identical prompts skip the network entirely
+def complete(prompt: str) -> str:
+    # ... real call to the inference gateway (ch24 — FastAPI, ch29 — reliability) ...
+    return f"completion for: {prompt[:20]}"
+
+complete("summarize the Q3 report")
+complete("summarize the Q3 report")               # served from lru_cache — no retry, ~0ms
+print(dict(METRICS["complete"]))
+# {'count': 2, 'total_ms': 3.1, 'errors': 0}
+```
+
+Read the stack from the function upward: a call hits `metered` (timer and counter), then `retry` (loop),
+then `lru_cache` (memo check), then the network. Cache hits short-circuit before retry even runs,
+which is why `lru_cache` sits innermost. This is your Spring interceptor chain, but the
+ordering is visible in three lines instead of buried in `@Order` and proxy configuration.
+
+Note that `functools.cache` and `lru_cache` are not thread-safe for eviction in a way you should rely
+on for correctness across processes, and they key arguments by hash value, so use them only on functions
+with hashable arguments and no side effects. For a shared, multi-replica
+cache you want Redis behind a custom `@cache` decorator, not the in-process one (see Practice 3).
+
+## Tiered notes
+
+**Senior developer.** `functools.wraps` is not optional polish; it is how the wrapped function keeps
+its `__name__`, docstring, and signature. FastAPI, Pydantic, Click, and pytest all introspect
+the signature, and a wrapper without `@wraps` silently breaks dependency injection and OpenAPI schema
+generation. When you genuinely need the wrapper to expose a different signature, reach for
+`functools.wraps` plus `__signature__`, or `inspect.signature` manipulation, but know that you are off the
+common path.
+
+**Operations and platform.** Because decorators run at import, a decorator that does I/O at module
+load (opens a connection, reads a config file, calls a remote service) moves that failure into your
+startup and health-check window and slows cold starts, which is painful in serverless and in
+Kubernetes readiness probes. Keep import-time decorator work to pure registration and defer all I/O
+into the wrapper, which runs at runtime. Expose decorator-collected metrics (the `METRICS` registry above)
+through your `/metrics` endpoint so Prometheus scrapes per-route latency and error counts for free.
+
+**Architecture.** Decorators are Python's answer to AOP cross-cutting concerns, but with a critical
+difference: there is no container deciding whether to apply them. That is more transparent, because you can
+read the stack, but less centralized, since no single place enforces "every external call must have a
+timeout." For a fleet of services, codify the standard stack (`@metered @retry @timeout`) in a
+shared internal library and lint for its presence on route handlers, or you will get drift. On the build-versus-buy
+question for retries and circuit-breaking, `tenacity` is the mature library; reach for it over a hand-rolled
+`@retry` once you need jitter, retry-on-result, and async support (ch29).
+
+**Applied to ML and LLM systems.** LLM gateways fail in two ways, and a decorator must tell them apart.
+Transient errors (`429` rate limits, `503`/`502` overload, socket timeouts) are worth retrying
+with exponential backoff plus jitter. The jitter desynchronizes a fleet of clients so they do not
+all retry on the same beat and overwhelm the API again. Permanent errors (a `4xx` bad request, a
+content refusal, an auth failure) must fail fast, because retrying only burns latency and tokens. So
+your `@retry` discriminates on exception type, never blindly on `Exception`.
+
+```python
+import functools, time, random
+
+class TransientError(Exception): ...   # 429 / 5xx — back off and retry
+class PermanentError(Exception): ...   # 4xx / refusal — never retry
+
+def retry_llm(max_attempts: int = 5, base: float = 0.5, cap: float = 8.0):
+    def decorator(func):
