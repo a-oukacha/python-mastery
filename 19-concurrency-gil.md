@@ -287,3 +287,75 @@ print(f"16 LLM calls, threads: {time.perf_counter() - t0:.2f}s")   # ~0.4s, not 
 if __name__ == "__main__":
     with ProcessPoolExecutor(max_workers=4) as pool:
         sizes = list(pool.map(local_tokenize, [a for a in answers]))
+    print(f"tokenized {len(sizes)} answers across 4 cores")
+```
+
+The reflex to reach for `asyncio` on every LLM workload is overkill; threads are sufficient until
+you are juggling thousands of concurrent calls (ch. 21). The reverse trap is pushing CPU-bound
+embedding or tokenization through a thread pool and wondering why it is no faster than sequential.
+
+---
+
+## Senior reflexes
+
+- If the task is "make this batch faster" and it is a Python loop, reach for `ProcessPoolExecutor`,
+  not threads. The thread pool will compile, run, and change nothing. Use processes for CPU
+  parallelism.
+- For many slow network or disk calls, use `ThreadPoolExecutor` (or asyncio if fan-out is large).
+  Threads overlap the waiting, which is where they earn their keep.
+- Before any of that, ask whether you can vectorize it. If the hot loop can become a NumPy,
+  pandas, or PyTorch operation, it runs in C with the GIL released, often faster than any process
+  pool and with no IPC. Try this first for numeric ML work (ch. 31).
+- For shared mutable state across threads, reach for `Lock` by reflex, exactly as `synchronized`
+  in Java. The GIL is not your concurrency-control mechanism.
+- Be alert to a `ThreadPoolExecutor` wrapping a tight Python compute loop. Someone ported a Java
+  pattern verbatim, and it is a no-op at best.
+
+---
+
+## Anti-patterns and gotchas
+
+- **Threads for CPU work, the cardinal mistake.** Porting `ExecutorService` over a pure-Python
+  compute loop and expecting N-core speedup yields 1x and GIL contention. Use processes or
+  vectorization.
+- **Assuming the GIL makes code thread-safe.** `counter += 1`, `list.append` in a loop, and dict
+  mutation across threads are all racy. The GIL serializes bytecodes, not your operations. Lock
+  shared mutable state.
+- **Forgetting `if __name__ == "__main__":` with multiprocessing.** On `spawn` (the default on
+  macOS and Windows, and increasingly elsewhere) each child re-imports your module, and without
+  the guard you get an unbounded chain of forked processes. Always guard the entry point.
+- **Un-picklable arguments to a process pool.** Lambdas, local closures, open file handles, and DB
+  connections cannot be pickled and raise `PicklingError`. Pass plain data and recreate connections
+  in the worker.
+- **Fine-grained tasks through a process pool.** For tiny tasks, pickling and IPC cost more than
+  the work. Batch them with `chunksize=`, or you will be slower than sequential.
+- **Believing free-threading already fixed everything (2026 reality).** PEP 703's free-threaded
+  ("no-GIL") build became officially supported in Python 3.14 (PEP 779, Phase II) after shipping as
+  experimental in 3.13, but it is not the default build, it carries a single-thread penalty of
+  roughly 5 to 10%, and much of the C-extension ecosystem is not yet free-threading-ready. Treat it
+  as emerging, not the baseline you can assume in production. The GIL is still the model you design
+  for.
+
+---
+
+## Practice
+
+1. **Prove the GIL to yourself (ML batch).** Take the `extract_features` example and run all
+   three: sequential, `ThreadPoolExecutor(8)`, and `ProcessPoolExecutor(8)`. Time each with
+   `perf_counter`. Confirm that threads are roughly equal to sequential and processes are roughly N
+   times faster. Then rewrite `extract_features` to do its counting with `collections.Counter` over
+   a NumPy or `re` path and re-measure, noting where the GIL is and is not the bottleneck.
+
+2. **Pick the right tool per stage.** Build a two-stage pipeline: stage A fetches 200 documents via
+   a `time.sleep`-backed `fetch_doc` (I/O); stage B runs `extract_features` (CPU). Wire stage A
+   with threads and stage B with processes, time the whole thing, then deliberately swap the
+   executors (threads for B, processes for A) and explain, with numbers, why each swap is worse.
+
+3. **Find and fix the race.** Run the four-thread `counter += 1` example and record how far short
+   of 4,000,000 it lands across five runs. Add a `threading.Lock`, confirm it is now exact, then
+   measure the lock's overhead. Write one sentence a Java developer would understand about why the
+   GIL did not make the unlocked version safe.
+
+---
+
+Next: [20. Concurrent Executors and Futures](20-executors-futures.md)
