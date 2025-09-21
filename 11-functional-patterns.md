@@ -206,3 +206,73 @@ class Request:
 # --- routing policies are functions: Callable[[Request], Model] ---
 RoutingPolicy = Callable[[Request], Model]
 ROUTES: dict[str, RoutingPolicy] = {}
+
+def policy(name: str) -> Callable[[RoutingPolicy], RoutingPolicy]:
+    """Parameterized registration decorator -> fills ROUTES."""
+    def deco(func: RoutingPolicy) -> RoutingPolicy:
+        ROUTES[name] = func
+        return func
+    return deco
+
+@policy("cost")
+def cheapest(req: Request) -> Model:
+    return min(req.candidates, key=lambda m: m.cost_per_1k)
+
+@policy("latency")
+def fastest(req: Request) -> Model:
+    return min(req.candidates, key=lambda m: m.p50_latency_ms)
+
+@policy("quality")
+def best(req: Request) -> Model:
+    return max(req.candidates, key=lambda m: m.quality)
+
+def route(req: Request, policy_name: str = "cost") -> Model:
+    try:
+        return ROUTES[policy_name](req)         # look up the strategy, call it
+    except KeyError:
+        raise ValueError(f"unknown policy {policy_name!r}; have {sorted(ROUTES)}")
+
+models = (
+    Model("haiku", cost_per_1k=0.25, p50_latency_ms=180, quality=0.78),
+    Model("sonnet", cost_per_1k=3.0, p50_latency_ms=420, quality=0.91),
+    Model("opus", cost_per_1k=15.0, p50_latency_ms=900, quality=0.96),
+)
+req = Request("Summarize this filing.", max_tokens=512, candidates=models)
+print(route(req, "cost").name)        # haiku
+print(route(req, "quality").name)     # opus
+```
+
+Adding a new policy, such as a budget-aware one that needs configuration, is where state reappears, and the closure suits the task: a function that returns a configured policy:
+
+```python
+def under_budget(max_cost: float) -> RoutingPolicy:
+    """Factory: returns a policy closing over a budget ceiling."""
+    def chosen(req: Request) -> Model:
+        affordable = [m for m in req.candidates if m.cost_per_1k <= max_cost]
+        pool = affordable or list(req.candidates)
+        return max(pool, key=lambda m: m.quality)   # best within budget
+    return chosen
+
+ROUTES["budget"] = under_budget(max_cost=5.0)        # configured at wiring time
+print(route(req, "budget").name)                     # sonnet
+```
+
+The same registry drives a pipeline-step registry for the request lifecycle, covering the guardrail, PII redaction, and prompt compression. Each step is a callable enrolled by name and composed in order:
+
+```python
+STEPS: dict[str, Callable[[str], str]] = {}
+
+def step(name: str):
+    def deco(f): STEPS[name] = f; return f
+    return deco
+
+@step("strip")
+def _(s: str) -> str: return s.strip()
+
+@step("redact")
+def _(s: str) -> str: return s.replace("@", "[at]")        # toy PII redaction
+
+def preprocess(prompt: str, pipeline: list[str]) -> str:
+    for name in pipeline:                                  # Chain-of-Responsibility, as a list
+        prompt = STEPS[name](prompt)
+    return prompt
