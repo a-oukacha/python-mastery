@@ -67,3 +67,72 @@ np.random.default_rng(0).random((3, 4))  # 3x4 in [0,1), seeded RNG
 ```
 
 ### Vectorized ops and ufuncs: the loop runs in C
+
+```python
+a = np.array([1.0, 2.0, 3.0, 4.0])
+b = np.array([10.0, 20.0, 30.0, 40.0])
+
+a + b          # array([11., 22., 33., 44.])  -> elementwise, one C kernel
+a * 2          # array([2., 4., 6., 8.])      -> scalar broadcast
+np.exp(a)      # ufunc: exp applied to every element in C
+a > 2          # array([False, False,  True,  True])  -> boolean mask
+a[a > 2]       # array([3., 4.])  -> masked selection, no loop
+a.sum(), a.mean(), a.max()         # reductions in C
+np.dot(a, b), a @ b                # dot product: 1*10+2*20+... = 300.0
+```
+
+A ufunc (universal function) is a vectorized C kernel: `np.exp`, `np.sqrt`, `np.maximum`, and the
+arithmetic operators. `+` on two ndarrays is a ufunc call. You almost never need to write the loop.
+
+### Broadcasting: align shapes without copying
+
+Broadcasting stretches a smaller array across a larger one without materializing copies, as long as
+each dimension is equal or one of them is 1:
+
+```python
+m = np.arange(12).reshape(3, 4)      # shape (3, 4)
+col_means = m.mean(axis=0)           # shape (4,)  -> mean of each column
+centered  = m - col_means            # (3,4) - (4,) broadcasts over rows
+                                      # NO explicit loop, NO temp copy of col_means
+
+row = np.array([1, 2, 3])            # (3,)
+colv = row.reshape(3, 1)             # (3,1)
+row + colv                            # (3,) + (3,1) -> (3,3) outer-sum grid
+```
+
+`axis` is the key argument for reductions on 2-D data: `axis=0` collapses rows (a per-column result),
+and `axis=1` collapses columns (a per-row result). Get this wrong and your feature normalization quietly
+normalizes the wrong direction.
+
+### dtype, copy vs view: the memory gotchas
+
+```python
+big = np.ones(1_000_000, dtype=np.float64)   # 8 MB
+small = big.astype(np.float32)               # 4 MB — half the RAM, enough for most models
+print(big.nbytes, small.nbytes)              # 8000000 4000000
+
+# Slicing returns a VIEW (shares memory) — mutation leaks back:
+arr = np.arange(6)
+sl = arr[1:4]          # view onto arr
+sl[0] = 99
+print(arr)             # [ 0 99  2  3  4  5]  <- original changed!
+print(sl.base is arr)  # True -> it's a view; .base is None means it's a copy
+safe = arr[1:4].copy() # explicit copy when you need isolation
+
+# object dtype is the silent killer — falls back to Python objects, no C speedup:
+bad = np.array([1, "two", 3.0])   # dtype('<U32') or object -> NOT a fast numeric array
+print(bad.dtype)                  # everything coerced; vectorized math is gone
+```
+
+An `object` dtype means NumPy is storing Python object pointers again, so you have lost every performance
+benefit and are back to interpreted speed. Always check that `.dtype` is a real numeric type.
+
+### pandas: vectorized tabular feature work
+
+```python
+import pandas as pd
+
+df = pd.DataFrame({
+    "tokens": [12, 340, 58, 901],
+    "doc_id": ["a", "b", "c", "d"],
+    "text":   ["Hello", "  WORLD ", "café", "RAG"],
