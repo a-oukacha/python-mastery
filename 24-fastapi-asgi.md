@@ -136,3 +136,73 @@ async def extract_invoice(...): ...
 
 # main.py
 from routers import extraction
+app.include_router(extraction.router)
+```
+
+`APIRouter` is a `@RestController` with a `prefix` (a `@RequestMapping` base path) and `tags` (Swagger grouping). `app.include_router(...)` mounts it. This is how you avoid a single 3000-line `main.py`, covered fully in ch25.
+
+### `async def` versus `def`, and the threadpool (ties to ch21)
+
+```python
+import anyio
+
+
+@app.get("/async")
+async def io_bound():
+    return await call_model_async()      # runs ON the event loop; never block it
+
+
+@app.get("/sync")
+def cpu_or_legacy_blocking():
+    return blocking_sdk_call()           # FastAPI runs THIS in a threadpool automatically
+```
+
+This is an important runtime fact, taken from FastAPI's router source: a `def` handler is wrapped in `run_in_threadpool` (so a blocking call cannot stall the loop), while an `async def` handler runs directly on the event loop, and if it blocks, every concurrent request freezes. The mapping to ch21:
+
+| Your handler does... | Declare it | Why |
+|---|---|---|
+| `await`s an async client (httpx, async DB, async SDK) | `async def` | cooperates with the loop |
+| calls a blocking SDK, sync DB driver, or does CPU work | `def` | FastAPI threadpools it for you |
+| `async def` but calls something blocking | bug | stalls the whole server |
+
+If you are in an `async def` and must call blocking code, push it off the loop explicitly with `await anyio.to_thread.run_sync(blocking_fn)`.
+
+### `lifespan`: startup and shutdown (load the model once)
+
+```python
+from contextlib import asynccontextmanager
+from fastapi import FastAPI
+
+ml = {}
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    ml["client"] = await connect_model_client()   # startup: before traffic
+    yield                                          # app serves requests here
+    await ml["client"].aclose()                    # shutdown: graceful drain
+    ml.clear()
+
+
+app = FastAPI(lifespan=lifespan)
+```
+
+`lifespan` is the `@PostConstruct` and `@PreDestroy` (or `ApplicationListener`) equivalent for the whole app: everything before `yield` runs once at startup, and everything after it runs at shutdown. This is where you open the model client or DB pool once rather than per request. The deprecated `@app.on_event("startup")` is gone; use `lifespan`.
+
+---
+
+## In practice: an LLM inference and extraction gateway
+
+A gateway endpoint takes a typed request, calls a model, and returns a validated typed response, with OpenAPI docs generated automatically. This is the FastAPI side of [structured generation (../llm-architecture-patterns-home/patterns/03-structured-generation.md)](../llm-architecture-patterns-home/patterns/03-structured-generation.md): the Pydantic models are the schema contract at the service boundary.
+
+```python
+from contextlib import asynccontextmanager
+from typing import Annotated
+from fastapi import FastAPI, HTTPException, Query
+from pydantic import BaseModel, Field
+
+# ---- the contract: request & response as Pydantic models (ch13) ----
+
+class ExtractRequest(BaseModel):
+    document: str = Field(min_length=1, max_length=50_000)
+    schema_name: Annotated[str, Field(pattern=r"^[a-z_]+$")] = "invoice"
