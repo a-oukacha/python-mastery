@@ -153,3 +153,81 @@ class Settings(BaseSettings):
 
 @lru_cache  # built once per process -> this is how you get a "singleton bean"
 def get_settings() -> Settings:
+    return Settings()
+
+SettingsDep = Annotated[Settings, Depends(get_settings)]
+```
+
+```python
+# deps.py
+from typing import Annotated, Iterator
+from fastapi import Depends, Header, HTTPException
+from openai import OpenAI
+from sqlalchemy.orm import Session, sessionmaker
+from .settings import SettingsDep, get_settings
+
+# --- LLM client: one per process, NOT per request (constructing it is expensive) ---
+@lru_cache
+def get_llm_client() -> OpenAI:
+    s = get_settings()
+    return OpenAI(base_url=s.llm_base_url, api_key=s.llm_api_key)
+
+LLMDep = Annotated[OpenAI, Depends(get_llm_client)]
+
+# --- DB session: per request, yield-based teardown ---
+_SessionLocal = sessionmaker()  # bound to engine in lifespan
+
+def get_session(s: SettingsDep) -> Iterator[Session]:
+    db = _SessionLocal()
+    try:
+        yield db
+        db.commit()              # commit on success
+    except Exception:
+        db.rollback()            # roll back on any handler error
+        raise
+    finally:
+        db.close()
+
+SessionDep = Annotated[Session, Depends(get_session)]
+
+# --- Repository: depends on the session (sub-dependency) ---
+class PromptRepository:
+    def __init__(self, db: SessionDep):
+        self.db = db
+    def save(self, user_id: str, prompt: str, completion: str) -> None:
+        self.db.add(LogRow(user_id=user_id, prompt=prompt, completion=completion))
+
+RepoDep = Annotated[PromptRepository, Depends(PromptRepository)]
+
+# --- Auth: reusable across every protected route ---
+class User:
+    def __init__(self, id: str): self.id = id
+
+def current_user(authorization: Annotated[str, Header()]) -> User:
+    if not authorization.startswith("Bearer "):
+        raise HTTPException(401, "missing bearer token")
+    return User(id=decode(authorization.removeprefix("Bearer ")))  # decode = your JWT logic
+
+UserDep = Annotated[User, Depends(current_user)]
+```
+
+```python
+# routers/chat.py — routers -> services -> repositories layering
+from fastapi import APIRouter, BackgroundTasks
+from .deps import LLMDep, RepoDep, UserDep, SettingsDep
+
+router = APIRouter(prefix="/chat", tags=["chat"])
+
+@router.post("/")
+def complete(
+    body: ChatRequest,
+    user: UserDep,           # auth gate + identity
+    llm: LLMDep,             # singleton client, injected
+    repo: RepoDep,           # repo (which pulled in the session, which pulled in settings)
+    settings: SettingsDep,
+    tasks: BackgroundTasks,  # injected like any dependency; runs AFTER response
+) -> ChatResponse:
+    out = ChatService(llm, settings).complete(body.messages)   # thin handler -> service
+    tasks.add_task(repo.save, user.id, body.text, out)         # persist off the hot path
+    return ChatResponse(text=out)
+```
