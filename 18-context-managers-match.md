@@ -84,3 +84,89 @@ Writing a whole class for two methods is boilerplate. `contextlib.contextmanager
 generator into a context manager: everything before `yield` is `__enter__`, the yielded value is
 what `as` binds, and everything after `yield` is `__exit__` (ch17, where generators are the engine
 here).
+
+```python
+import contextlib, time
+
+@contextlib.contextmanager
+def timed(label):
+    start = time.perf_counter()
+    try:
+        yield                            # <- with-body runs here
+    finally:
+        dur = time.perf_counter() - start
+        print(f"{label}: {dur*1000:.1f}ms")
+
+with timed("query"):
+    sum(range(1_000_000))
+# query: 12.3ms
+```
+
+The `try/finally` around `yield` is required in practice: an exception in the with-body is
+re-raised at the `yield` line, so without `finally` the teardown never runs and the resource
+leaks. To suppress an exception with `@contextmanager`, catch it in the generator with `except`
+and do not re-raise. The decorator inverts the default, so a caught and unraised exception is
+suppressed.
+
+### `suppress`, `ExitStack`, multiple managers
+
+```python
+import contextlib, os
+
+# suppress: EAFP one-liner, replaces try/except: pass
+with contextlib.suppress(FileNotFoundError):
+    os.remove("/tmp/maybe-not-there.lock")
+
+# multiple managers in one statement — closed LIFO (3.10+ parenthesized form)
+with (
+    open("a.txt") as a,
+    open("b.txt", "w") as b,
+):
+    b.write(a.read())
+
+# ExitStack: a DYNAMIC number of managers (you don't know how many up front)
+def merge(paths: list[str]) -> str:
+    with contextlib.ExitStack() as stack:
+        files = [stack.enter_context(open(p)) for p in paths]
+        return "".join(f.read() for f in files)   # all closed LIFO on exit
+```
+
+`ExitStack` is Python's answer to Go's `defer`: register cleanups at runtime, and they unwind in
+reverse order when the block ends, even if you registered a variable number of them.
+
+### Structural pattern matching: `match` / `case`
+
+```python
+def http_action(status: int):
+    match status:
+        case 200 | 201 | 204:                    # or-pattern
+            return "ok"
+        case 301 | 302 | 307 | 308:
+            return "redirect"
+        case int() if 400 <= status < 500:       # class pattern + guard
+            return "client-error"
+        case int() if status >= 500:
+            return "server-error"
+        case _:                                  # wildcard (no bind)
+            return "unknown"
+```
+
+The more capable use is destructuring sequences, mappings, and class instances, binding parts as
+you match:
+
+```python
+def describe(point):
+    match point:
+        case (0, 0):                     # literal sequence pattern
+            return "origin"
+        case (x, 0):                     # capture x, require y == 0
+            return f"on x-axis at {x}"
+        case (x, y) if x == y:           # guard
+            return f"diagonal at {x}"
+        case [first, *rest]:             # sequence with rest-capture
+            return f"first={first}, {len(rest)} more"
+        case _:
+            return "no idea"
+
+# Class patterns destructure by attribute (and by position via __match_args__)
+from dataclasses import dataclass
