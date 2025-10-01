@@ -346,3 +346,90 @@ def register(name: str) -> Callable[[Callable], Callable]:
     def wrap(fn: Callable) -> Callable:
         TOOLS[name] = fn                             # store the function; return it unchanged
         return fn
+    return wrap
+
+@register("get_weather")
+def get_weather(city: str) -> str:
+    return f"{city}: 21°C, clear"
+
+@register("add")
+def add(a: float, b: float) -> float:
+    return a + b
+
+def dispatch(tool_use: dict[str, Any]) -> Any:       # tool_use = a model's tool_use block
+    fn = TOOLS.get(tool_use["name"])
+    if fn is None:                                    # validate at the model/runtime boundary
+        return {"error": f"unknown tool: {tool_use['name']!r}"}
+    return fn(**tool_use["input"])                    # behavior selected by data, not control flow
+
+# What the model emits; you dispatch and return the result for the next turn:
+print(dispatch({"name": "get_weather", "input": {"city": "Lyon"}}))  # Lyon: 21°C, clear
+print(dispatch({"name": "add", "input": {"a": 2, "b": 3}}))          # 5.0
+print(dispatch({"name": "nope", "input": {}}))                       # {'error': "unknown tool: 'nope'"}
+```
+
+---
+
+## Senior reflexes
+
+- When you need to inject behavior, the first instinct is to pass a function or callable as a parameter, not to
+  define an ABC and a subclass. Strategy is a parameter in Python.
+- To dispatch on a string or type, reach for a `dict[str, Callable]`, not an `if/elif` ladder or a
+  `match`. Adding a case means adding a dict entry, often via a `@register` decorator.
+- A lambda longer than roughly one clause is a warning sign. Name it with `def`. If a lambda has a conditional and
+  a method call, it is a function in disguise.
+- `lambda a, b: a + b` is a warning sign too. That is `operator.add`. Reaching for `operator` and `itemgetter` is the
+  habit that separates Pythonic code from Java-ported code.
+- For a callback with config or memory, use a closure for one small captured value, and a callable class
+  (`__call__`) the moment there is real state or you want to test, introspect, or pickle it.
+- To adapt an N-argument function to an M-argument callback API, use `functools.partial` immediately, rather than writing a
+  wrapper lambda.
+
+---
+
+## Anti-patterns and gotchas
+
+- Calling a function value with `.apply()`, `.get()`, or `.accept()`. This is Java muscle memory. A
+  Python callable is invoked with `f(x)` directly. There is no `apply`.
+- Late-binding closures in a loop. The classic case:
+  ```python
+  handlers = [lambda: i for i in range(3)]
+  print([h() for h in handlers])     # [2, 2, 2] — NOT [0,1,2]!
+  ```
+  Each lambda closes over the variable `i`, not its value at creation. Fix it with a default argument
+  (`lambda i=i: i`) or `partial(operator.itemgetter, i)`. Java's "effectively final" rule prevents
+  this entirely, so it surprises Java developers.
+- `UnboundLocalError` from rebinding a free variable. `count += 1` inside a nested function
+  without `nonlocal` creates a new local and raises. Mutating a captured list or dict works without
+  `nonlocal` (you are not rebinding the name); rebinding an int or str requires it.
+- The block-lambda habit. Trying to cram statements into a `lambda` (assignment, `try`, multiple
+  lines). Python will not allow it, and that is a signal to write a `def`, not to fight the syntax.
+- Pickling a lambda or closure across processes. `ProcessPoolExecutor(...).map(lambda x: ..., xs)`
+  fails with `PicklingError`. Use a module-level function or a `partial` of one.
+- Mutable default argument. In `def add(x, items=[])` the list is created once at def time
+  and shared across calls (it is an attribute of the function object). Use `items=None` then
+  `items = items or []`. This is a first-class-functions trap because the default lives on the function
+  value.
+
+---
+
+## Practice
+
+1. **Tool registry, finished.** Extend the `@tool` registry: add `list_tools()` returning sorted
+   names, and a `dispatch_safe(call)` that catches `LookupError`/`TypeError` (wrong args) and returns
+   a structured `{"error": ...}` instead of raising. This is the anti-corruption boundary for model-emitted
+   tool calls (ch. 03). Verify that a bad tool name and a missing argument both yield clean error dicts.
+
+2. **Strategy via callables.** Write `process_batch(items, *, transform, keep)` where `transform` and
+   `keep: Callable[[Any], bool]` are passed in. Call it once with lambdas, once with
+   callables built from `operator` and `partial` (for example `keep=partial(operator.lt, 0)`), and once passing a
+   bound method. Confirm all three produce the same result, demonstrating that any callable fits.
+
+3. **Closure vs callable handler.** Implement a rate limiter two ways: (a) `make_limiter(max_calls)`
+   returning a closure using `nonlocal`, and (b) a `RateLimiter` dataclass with `__call__`. Pickle
+   both with `pickle.dumps`; observe that the closure fails and the instance succeeds. Write one sentence
+   on when you would still pick the closure (answer: trivial state that never crosses a process boundary).
+
+---
+
+Next: [09. Decorators in Depth](09-decorators.md)
