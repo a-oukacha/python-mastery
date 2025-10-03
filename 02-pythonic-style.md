@@ -147,3 +147,78 @@ head, *_, tail = [1, 2, 3, 4, 5]      # → head=1, tail=5; '_' = "don't care ab
 for code, rate in {"eur": 1.0, "usd": 1.08}.items():
     print(f"{code.upper()}: {rate}")
 ```
+
+### Direct iteration, enumerate, and zip
+
+```python
+names = ["alice", "bob", "carol"]
+
+for name in names:                    # ✅ iterate the collection itself
+    print(name)
+
+for i, name in enumerate(names, start=1):   # index + value; start at 1 for human-facing output
+    print(f"{i}. {name}")
+
+scores = [90, 85, 88]
+for name, score in zip(names, scores):      # parallel iteration — no shared index
+    print(f"{name}: {score}")
+
+# zip stops at the shortest; use strict=True (3.10+) to assert equal lengths
+for n, s in zip(names, scores, strict=True):
+    ...
+```
+
+### f-strings: interpolation, formatting, and debugging
+
+```python
+name, ratio = "gpt", 0.8473
+f"{name} hit {ratio:.1%}"     # → 'gpt hit 84.7%'   (format spec after the colon)
+f"{name!r}"                   # → "'gpt'"           (!r = repr, !s = str, !a = ascii)
+f"{ratio=}"                   # → 'ratio=0.8473'    (self-documenting — great for logs/debug)
+f"{1234567:_}"               # → '1_234_567'        (thousands separator)
+```
+
+### `is` versus `==` (teaser)
+
+```python
+[1, 2] == [1, 2]    # True  — same *value*   (Java's .equals)
+[1, 2] is [1, 2]    # False — different *objects* (Java's ==)
+x is None           # ✅ identity check for singletons None/True/False — never '== None'
+```
+
+`==` is value equality and `is` is identity. The full treatment, including the small-int and
+interned-string surprises, is in [ch07](07-references-mutability-gc.md).
+
+---
+
+## In practice
+
+Consider an NLP token-cleaning step: lowercase the text, strip punctuation, drop stopwords and empty
+strings, and dedupe while preserving order. The Java-transliterated version comes first, then the
+Pythonic one.
+
+```python
+# ❌ Java-in-Python: index loops, LBYL guards, manual accumulator, strict booleans
+import re
+
+STOPWORDS = {"the", "a", "an", "of", "to", "is"}
+
+def clean_tokens_javaish(text):
+    if text == None or len(text) == 0:          # LBYL + strict empty check
+        return []
+    raw = text.split(" ")
+    result = []
+    seen = {}                                    # dict-as-set, the Java HashMap reflex
+    for i in range(len(raw)):                     # index loop over a list we never index by hand
+        token = raw[i].lower()
+        token = re.sub(r"[^a-z0-9]", "", token)
+        if len(token) == 0:                       # empty after stripping
+            continue
+        if STOPWORDS.__contains__(token):         # method call instead of 'in'
+            continue
+        if seen.get(token) == None:               # '== None' + dict-as-set
+            seen[token] = True
+            result.append(token)
+    return result
+```
+
