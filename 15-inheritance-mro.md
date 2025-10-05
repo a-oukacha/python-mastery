@@ -148,3 +148,79 @@ class UpperCaseMixin:
         return super().__getitem__(self._fold(key))
 
     @staticmethod
+    def _fold(key):
+        return key.upper() if isinstance(key, str) else key
+
+
+class UpperDict(UpperCaseMixin, collections.UserDict):  # mixin FIRST
+    pass
+
+
+d = UpperDict()
+d["abc"] = 1
+print(d["AbC"], list(d.keys()))   # 1 ['ABC']
+```
+
+If you wrote `class UpperDict(collections.UserDict, UpperCaseMixin)`, `UserDict`'s
+`__setitem__` would win in the MRO and the mixin would never fold keys. Mixins go to the left
+so they sit early in the MRO and are reached first via `super()`.
+
+### Subclassing built-ins is a trap
+
+```python
+class DoppelDict(dict):                 # subclassing the C-level builtin directly
+    def __setitem__(self, key, value):
+        super().__setitem__(key, [value] * 2)
+
+dd = DoppelDict(one=1)                   # __init__ IGNORES our __setitem__
+print(dd)                                # {'one': 1}      ← not duplicated!
+dd["two"] = 2                            # [] operator DOES call it
+print(dd)                                # {'one': 1, 'two': [2, 2]}
+dd.update(three=3)                       # update() ALSO ignores it
+print(dd)                                # {'three': 3, ...}  ← not duplicated!
+```
+
+Built-ins written in C do not reliably call your Python overrides. The fix is to subclass
+`collections.UserDict`, `UserList`, or `UserString`; written in Python, they behave
+consistently.
+
+## In practice
+
+**A microservice base layer.** Several CRUD microservices need shared cross-cutting behavior:
+timestamps and structured logging. The Java reflex is a `BaseService` superclass plus
+interfaces with default methods. The Pythonic equivalent is a thin base plus cooperative
+mixins.
+
+```python
+from datetime import datetime, UTC
+from typing import Any, Protocol
+import logging
+
+logger = logging.getLogger("svc")
+
+
+class Repository(Protocol):              # ch. 14 — structural interface, not a base class
+    def insert(self, record: dict[str, Any]) -> str: ...
+
+
+class BaseService:
+    """Concrete root of the cooperative chain. MUST sit last among the bases."""
+    def __init__(self, repo: Repository, **kwargs: Any) -> None:
+        super().__init__(**kwargs)       # absorbs leftover kwargs, ends at object()
+        self.repo = repo
+
+    def create(self, record: dict[str, Any]) -> str:
+        return self.repo.insert(record)
+
+
+class TimestampMixin:
+    """Adds created_at. No instance state of its own."""
+    def create(self, record: dict[str, Any]) -> str:
+        record = {**record, "created_at": datetime.now(UTC).isoformat()}
+        return super().create(record)    # next in MRO — NOT 'the parent'
+
+
+class LoggingMixin:
+    """Structured logging around create. Cooperative."""
+    def create(self, record: dict[str, Any]) -> str:
+        logger.info("create.start", extra={"keys": sorted(record)})
