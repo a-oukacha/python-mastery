@@ -224,3 +224,78 @@ class LoggingMixin:
     """Structured logging around create. Cooperative."""
     def create(self, record: dict[str, Any]) -> str:
         logger.info("create.start", extra={"keys": sorted(record)})
+        rid = super().create(record)
+        logger.info("create.done", extra={"id": rid})
+        return rid
+
+
+class OrderService(LoggingMixin, TimestampMixin, BaseService):
+    """Aggregate class: combine behaviors, add nothing of its own."""
+
+
+print([c.__name__ for c in OrderService.__mro__])
+# ['OrderService', 'LoggingMixin', 'TimestampMixin', 'BaseService', 'object']
+
+class InMemoryRepo:
+    def insert(self, record): print("INSERT", record); return "id-1"
+
+OrderService(repo=InMemoryRepo()).create({"item": "widget"})
+# log create.start → TimestampMixin adds created_at → BaseService.insert → log create.done
+```
+
+`create` flows from `LoggingMixin` to `TimestampMixin` to `BaseService` purely because of
+`OrderService.__mro__`. No mixin names another. Reorder the bases and the behavior composes
+differently: flexible, but a hazard if the order is load-bearing and undocumented.
+
+**Composition usually wins.** This works, but the same behavior is often cleaner as decorators
+or injected collaborators (ch. 25, DI). Logging and timestamping are not "is-a OrderService";
+they are services it uses. A composed design such as `OrderService(repo, clock, log)`
+delegating to plain objects is testable without tracking the MRO, and it does not break when
+someone adds a fourth mixin in the wrong position. Use mixins when a framework expects them
+(Django, DRF), and prefer composition when you own the design.
+
+## Tiered notes
+
+**Senior developer.** Zero-argument `super()` works only inside a normal `class` body, where
+the compiler injects the `__class__` cell it needs. It returns a proxy bound to the next MRO
+entry after the defining class, computed against the receiver's MRO. Always call
+`super().__init__(**kwargs)` and let `**kwargs` flow down so that cooperative `__init__` chains
+do not fail when a link takes extra arguments. Name mixins with a `Mixin` suffix, since that is
+the only signal Python gives.
+
+**Operations and platform.** Deep MRO chains make stack traces longer and harder to triage:
+one logical `create` can show six frames across mixins. Keep chains shallow.
+`__init_subclass__` (ch. 23) lets a base run validation or registration at subclass-definition
+time, for example auto-registering every service subclass into a plugin registry at import,
+which moves failures to startup rather than the first request and gives a fleet a useful
+fail-fast property.
+
+**Architecture.** The Fluent Python rule separates the two reasons to inherit. Interface
+inheritance ("is-a", subtyping) maps to ABCs or `Protocol`. Implementation inheritance (reuse)
+maps to mixins, and even then composition is preferable. Tall trees mean tight coupling, where
+a base change ripples into every leaf. MI of ABCs is fine, since those are interfaces; MI of
+stateful concrete classes is where designs decay. If you cannot draw the MRO on a whiteboard,
+your reviewer cannot either.
+
+**Applied to ML and LLM systems.** Agent and chain frameworks tempt deep trees such as
+`BaseAgent`, `ToolAgent`, `RetryingToolAgent`, `CachingRetryingToolAgent`. Each layer
+hard-codes the next and the hierarchy ossifies: you cannot have retries without tools, or swap
+memory per agent. Compose instead. An `Agent` holds its collaborators (an LLM client, a tool
+registry, a memory) wired in at construction; behaviors become objects you mix per instance
+rather than ancestors baked into a type. Reserve a mixin for the rare genuinely cross-cutting
+concern.
+
+```python
+from dataclasses import dataclass, field
+
+class LLM:                                     # stub collaborator
+    def complete(self, prompt: str) -> str: return f"<reply to {prompt!r}>"
+
+class Memory:                                  # stub collaborator
+    def __init__(self): self.turns: list[str] = []
+    def add(self, t: str) -> None: self.turns.append(t)
+
+class TokenCountingMixin:                       # rare justified mixin: pure cross-cutting state
+    tokens: int = 0
+    def run(self, prompt: str) -> str:
+        self.tokens += len(prompt.split())
