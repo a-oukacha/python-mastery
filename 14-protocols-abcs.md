@@ -221,3 +221,77 @@ Compare the Java version: `SqlRepo`, `MongoRepo`, and your Mockito fake would ea
 **Architecture.** The decision is `Protocol` versus ABC, and it is a real trade-off:
 - `Protocol` gives loose coupling and no shared implementation. It is ideal for ports and for typing code you do not own (a vendor SDK client, a stdlib object). Conformance is structural and retroactive; you can declare that an existing class fits without touching it.
 - ABC is the choice when you need shared implementation (concrete "default" methods every subclass inherits) together with hard enforcement (the class cannot be instantiated until abstract methods are overridden), or when you genuinely need reliable `isinstance` for dispatch. ABCs create nominal coupling, because subclasses import the base.
+- `.register()` is the bridge: keep an ABC for `isinstance` dispatch but admit unrelated classes as virtual subclasses without inheritance.
+
+As a rule of thumb, use a Protocol for what an object can do and an ABC for what it is and shares. Most service boundaries want Protocols.
+
+**Applied to ML and LLM systems.** Type your call sites against an `LLMClient` Protocol, never a concrete vendor SDK. The provider adapters (Anthropic, OpenAI, a local vLLM endpoint) and your deterministic `FakeLLM` all match the shape, and none of them inherit or import it, so you swap providers in production and inject a canned-response double in eval or CI without touching a single call site. Structural typing makes the seam free, and mypy proves each adapter fits.
+
+```python
+from typing import Protocol
+
+class LLMClient(Protocol):
+    def complete(self, prompt: str) -> str: ...   # the port — a shape, not a base class
+
+class AnthropicClient:                             # real adapter; no base class, no import of LLMClient
+    def __init__(self, model: str = "claude-opus-4-8") -> None:
+        import anthropic                           # pip install anthropic
+        self._client = anthropic.Anthropic()       # reads ANTHROPIC_API_KEY from the env
+        self._model = model
+
+    def complete(self, prompt: str) -> str:
+        msg = self._client.messages.create(
+            model=self._model, max_tokens=1024,
+            messages=[{"role": "user", "content": prompt}],
+        )
+        return next(b.text for b in msg.content if b.type == "text")
+
+class FakeLLM:                                      # eval/CI double — zero ceremony, deterministic
+    def __init__(self, canned: dict[str, str]) -> None: self._canned = canned
+    def complete(self, prompt: str) -> str: return self._canned.get(prompt, "FAKE: " + prompt[:20])
+
+def summarize(llm: LLMClient, text: str) -> str:   # depends only on the Protocol
+    return llm.complete(f"Summarize in one line: {text}")
+
+fake = FakeLLM({"Summarize in one line: hello world": "a greeting"})
+print(summarize(fake, "hello world"))              # a greeting — no network, fully reproducible
+# In prod: summarize(AnthropicClient(), "hello world")  # same call site, real provider
+```
+
+---
+
+## Senior reflexes
+
+- When defining an interface for a boundary, use a small `typing.Protocol` in the core module, not an ABC or a base class.
+- When typing a third-party object you cannot modify, use a `Protocol`. It conforms structurally and you never touch their code, whereas an ABC would require `.register()` or subclassing.
+- When every implementation should share a method, use an ABC with a concrete method (Java's `default`). That shared code is the only reason to prefer ABC over Protocol.
+- When forbidding the instantiation of an incomplete subclass, use `abc.ABC` plus `@abstractmethod`. It fails at construction rather than at call, which is the closest you get to compile-time checking in Python.
+- When you need `isinstance` at runtime, use an ABC or a `@runtime_checkable` Protocol, but remember that the Protocol check verifies only method names, not signatures. For "is it iterable or hashable," prefer the duck test (`iter(obj)`, `hash(obj)`) over `isinstance`.
+- A base class with no shared code and only `@abstractmethod`s is an interface wearing an ABC costume. Make it a `Protocol` and delete the inheritance from every adapter.
+
+---
+
+## Anti-patterns and gotchas
+
+- **Porting Java interfaces verbatim as base classes.** Writing `class Repository(ABC)` and forcing every adapter to `class SqlRepo(Repository)` recreates Java's nominal coupling for no benefit when there is no shared implementation. Use a `Protocol`; the adapters should not import the port at all.
+- **Trusting `@runtime_checkable` `isinstance` for correctness.** It checks that the method names exist, not their signatures, parameters, or return types. `isinstance(x, Repository)` passing does not mean `x.save(order)` will accept your argument. Static checking is the real guard; the runtime check is a smoke test at best.
+- **`.register()` without conforming.** `Repository.register(BadClass)` makes `isinstance` lie, because `register` performs no method check. You have promised conformance, and nothing verifies it until the missing method fails at runtime.
+- **Fat Protocols.** A Protocol with ten methods forces every consumer's argument to provide all ten, and every fake to stub all ten. Split by capability (ISP). Tiny Protocols compose; large ones calcify.
+- **Expecting the interpreter to enforce types.** Type hints and Protocols are not enforced at runtime; Python does duck typing only. Without mypy or pyright in CI, a `Protocol` is documentation that lies the moment someone ignores it. There is no `javac` here unless you install one.
+- **Reaching for `isinstance` where duck typing is cleaner.** `try: obj.read()` (EAFP) is more Pythonic and more accurate than `if isinstance(obj, Readable)`. Goose typing is for when `hasattr` would be clumsy or wrong (magic methods), not for your default control flow.
+
+---
+
+## Practice
+
+1. **Ports and adapters.** Take the `OrderService` above and add a third adapter, `RedisRepo`, that conforms to `Repository` without importing it. Then write a `pytest` fixture parametrized over `[SqlRepo, MongoRepo, RedisRepo]` running one shared contract test (a save-then-get round-trip). Run `mypy --strict` and confirm it accepts all three at the `OrderService(...)` call site.
+
+2. **Protocol versus ABC decision.** You are designing a `Notifier` abstraction with `EmailNotifier`, `SlackNotifier`, and a `RetryingNotifier` that wraps another notifier and retries on failure. The retry logic is shared. Decide whether to use a Protocol, an ABC, or both layered. Implement your choice and justify it in two sentences. The hint is that shared implementation is the tell.
+
+3. **Runtime-checkable gotcha.** Define `@runtime_checkable class LLMClient(Protocol)` with `complete(self, prompt: str, *, max_tokens: int) -> str`. Write a `BadClient` whose `complete` takes no arguments. Show that `isinstance(BadClient(), LLMClient)` returns `True` but calling `svc.summarize(...)` raises `TypeError`. Explain in one line why the runtime check did not save you, and what would have.
+
+---
+
+See also: ch10 (type hints and the `Protocol` teaser), ch13 (data classes and the `Order` value object), ch15 (inheritance and MRO, the nominal path in depth), and ch25 (dependency injection, wiring these ports).
+
+Next: [15. Inheritance, MRO and Mixins](15-inheritance-mro.md)
