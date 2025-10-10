@@ -137,3 +137,73 @@ Implementing this by hand is covered in ch12; the data-model `__dunder__` machin
 
 ```python
 a = {"the", "cat", "sat"}
+b = {"the", "dog", "ran"}
+
+a | b          # union           {'the','cat','sat','dog','ran'}
+a & b          # intersection    {'the'}
+a - b          # difference      {'cat','sat'}
+a ^ b          # symmetric diff  {'cat','sat','dog','ran'}
+
+"cat" in a     # O(1) membership — the reason sets exist
+
+# Dedup while preserving first-seen order (set loses order; dict.fromkeys keeps it)
+items = ["b", "a", "b", "c", "a"]
+list(set(items))                       # deduped, ORDER NOT GUARANTEED
+list(dict.fromkeys(items))             # ['b', 'a', 'c'] — deduped AND ordered
+```
+
+This distinction matters: `x in some_list` is O(n), while `x in some_set` is O(1). A membership check
+inside a loop over a list is a quadratic cost that is easy to overlook. Convert the list to a set first.
+
+---
+
+## In practice: an NLP vocabulary and term-frequency pipeline
+
+This example builds the front end of an NLP pipeline: tokenize a corpus, deduplicate the vocabulary, count term
+frequencies, and group documents by language. Each collections type has a role to play here.
+
+```python
+from collections import Counter, defaultdict
+import re
+
+DOCS = {
+    "doc1": ("en", "the cat sat on the mat the cat ran"),
+    "doc2": ("en", "a dog ran and the dog sat"),
+    "doc3": ("fr", "le chat le chien le chat"),
+}
+
+WORD_RE = re.compile(r"\w+")
+
+def tokenize(text: str) -> list[str]:
+    return WORD_RE.findall(text.lower())
+
+# 1) Term frequency across the whole corpus — Counter is the tally tool.
+corpus_tf: Counter[str] = Counter()
+for _lang, text in DOCS.values():
+    corpus_tf.update(tokenize(text))          # .update ADDS to existing counts
+
+print(corpus_tf.most_common(3))               # [('the', 4), ('cat', 2), ('ran', 2), ...]
+print(corpus_tf["dog"])                       # 2 — missing keys read as 0, never KeyError
+
+# 2) The vocabulary is a SET — unique terms, O(1) membership, free dedup.
+vocab: set[str] = set(corpus_tf)              # iterating a Counter yields its keys
+print(len(vocab), "unique terms")
+print("chat" in vocab)                        # True, O(1)
+
+# 3) Group documents by language with defaultdict — no "if key not in" dance.
+by_lang: dict[str, list[str]] = defaultdict(list)
+for doc_id, (lang, _text) in DOCS.items():
+    by_lang[lang].append(doc_id)
+print(dict(by_lang))                          # {'en': ['doc1','doc2'], 'fr': ['doc3']}
+
+# 4) Per-document term frequency — dict comprehension over Counters.
+doc_tf: dict[str, Counter[str]] = {
+    doc_id: Counter(tokenize(text)) for doc_id, (_lang, text) in DOCS.items()
+}
+
+# 5) Set algebra answers real questions in one line each:
+en_vocab = set().union(*(doc_tf[d] for d in by_lang["en"]))
+print("en-only terms:", en_vocab - {"the", "a"})         # stopword removal via difference
+
+# 6) Counter arithmetic: drop stopwords with subtraction.
+stopwords = Counter({"the": 999, "a": 999, "le": 999, "and": 999})
