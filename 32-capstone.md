@@ -316,3 +316,108 @@ write the Python `for` over vectors.
 
 ### 5. The service layer and async fan-out (ch.21)
 
+The orchestration. `TaskGroup` is structured concurrency: if one task fails, the group cancels the
+rest and propagates the failure, leaving no orphaned coroutines. The `Semaphore` bounds in-flight LLM calls so you do not
+overload your rate limit or the vLLM backend.
+
+```python
+# service.py
+import asyncio
+from contracts import ExtractRequest, ExtractResponse, LineItem, Settings
+
+def chunk_text(text: str, size: int = 4000) -> list[str]:
+    return [text[i:i + size] for i in range(0, len(text), size)]
+
+
+class ExtractionService:
+    def __init__(self, extractor, retriever, repo, settings: Settings):
+        self.extractor, self.retriever, self.repo, self.s = extractor, retriever, repo, settings
+
+    async def run(self, req: ExtractRequest) -> ExtractResponse:
+        chunks = chunk_text(req.text)
+        context = "\n".join(await self.retriever.top_k(req.query))     # ch.31
+        sem = asyncio.Semaphore(self.s.max_concurrency)                # ch.21 — bound the fan-out
+
+        async def extract_guarded(chunk: str) -> list[LineItem]:
+            async with sem:                                           # only N concurrent LLM calls
+                return await self.extractor.extract_one(chunk, context)
+
+        results: list[list[LineItem]] = []
+        async with asyncio.TaskGroup() as tg:                        # ch.21 — structured concurrency
+            tasks = [tg.create_task(extract_guarded(c)) for c in chunks]
+        for t in tasks:
+            results.extend(t.result())
+
+        items = results
+        await self.repo.save(req.document_id, items)                 # ch.26 — async repository
+        return ExtractResponse(
+            document_id=req.document_id, items=items,
+            chunks_processed=len(chunks), model_id=self.s.model_id,
+        )
+```
+
+Use `TaskGroup`, not `gather`. `asyncio.gather` leaves sibling tasks running when one raises, so you
+leak coroutines and the work keeps spending. `TaskGroup` (Python 3.11+) cancels the siblings and
+raises an `ExceptionGroup`, the structured-concurrency guarantee Java's `StructuredTaskScope` gives
+you. For a capstone service, always reach for `TaskGroup`.
+
+### 6. The async repository (ch.26)
+
+Spring Data `JpaRepository`, async. Every call is `await`-ed against an async driver, since the blocking
+JDBC reflex would stall the loop.
+
+```python
+# repo.py
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import insert
+
+class LineItemRepository:
+    def __init__(self, session_factory):           # async_sessionmaker, injected
+        self.session_factory = session_factory
+
+    async def save(self, document_id: str, items: list) -> None:
+        async with self.session_factory() as session:      # ch.18 — async context manager
+            async with session.begin():                     # transaction; commits on exit
+                await session.execute(insert(line_items_table), [
+                    {"document_id": document_id, **i.model_dump()} for i in items
+                ])
+```
+
+### 7. Wiring: FastAPI app, DI, auth, SSE, health (ch.24, 25, 28, 29, 30)
+
+The composition root. `Depends` is the IoC container, a function resolved per request. Auth is a
+`Depends` that decodes the JWT and rejects on failure. SSE is an async generator wrapped in
+`StreamingResponse`.
+
+```python
+# main.py
+import json, jwt
+from fastapi import FastAPI, Depends, HTTPException, Request, Response
+from fastapi.responses import StreamingResponse
+from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
+from contracts import ExtractRequest, ExtractResponse, Settings
+from service import ExtractionService
+
+app = FastAPI(title="extractor-svc")
+settings = Settings()                                # pydantic-settings (ch.13)
+
+# ── Auth boundary (ch.28) — a Depends, like a Spring Security filter ──────────────
+async def verify_jwt(request: Request) -> dict:
+    auth = request.headers.get("authorization", "")
+    if not auth.startswith("Bearer "):
+        raise HTTPException(401, "missing bearer token")
+    try:
+        return jwt.decode(auth[7:], settings.jwt_secret,
+                          algorithms=["HS256"], audience=settings.jwt_audience)
+    except jwt.PyJWTError as exc:
+        raise HTTPException(401, f"invalid token: {exc}") from exc
+
+# ── DI (ch.25) — assemble the service per request; deps wired here, the composition root ──
+async def get_service() -> ExtractionService:
+    return app.state.service                          # built once at startup (see lifespan)
+
+# ── Endpoints ─────────────────────────────────────────────────────────────────────
+@app.post("/extract", response_model=ExtractResponse)
+async def extract(req: ExtractRequest,
+                  _claims: dict = Depends(verify_jwt),       # auth runs first
+                  svc: ExtractionService = Depends(get_service)) -> ExtractResponse:
