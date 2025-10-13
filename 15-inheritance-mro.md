@@ -299,3 +299,78 @@ class TokenCountingMixin:                       # rare justified mixin: pure cro
     tokens: int = 0
     def run(self, prompt: str) -> str:
         self.tokens += len(prompt.split())
+        return super().run(prompt)              # cooperative — next in MRO
+
+@dataclass
+class Agent:                                     # HOLDS collaborators, doesn't inherit them
+    llm: LLM
+    memory: Memory
+    tools: dict[str, object] = field(default_factory=dict)
+    def run(self, prompt: str) -> str:
+        self.memory.add(prompt)
+        return self.llm.complete(prompt)
+
+class MeteredAgent(TokenCountingMixin, Agent):  # mixin FIRST, ch.-pattern intact
+    pass
+
+a = MeteredAgent(llm=LLM(), memory=Memory())
+print(a.run("summarize the diff"))              # <reply to 'summarize the diff'>
+print(a.tokens, len(a.memory.turns))            # 3 1  — counted + remembered, no deep tree
+```
+
+## Senior reflexes
+
+- When reading `super()`, do not think "parent"; think "next in `type(self).__mro__`." Print
+  the MRO before reasoning about any MI hierarchy: `[c.__name__ for c in Cls.__mro__]`.
+- When writing a reusable behavior class, make it a mixin: a `Mixin` suffix, no `__init__`
+  state, one focused concern, and every method calls `super()`. Then ask whether composition
+  would be simpler, which it usually is.
+- For a cross-cutting concern such as logging, timing, or auth, the first option to consider is
+  a decorator or an injected collaborator, not a mixin or a base class.
+- For a `dict` or `list` with custom behavior, use `UserDict` or `UserList` rather than
+  subclassing the builtin directly.
+- If a `super()` chain skips a class, look for a link that forgot to call `super()`; it
+  truncated the chain for everything downstream.
+- For `TypeError: Cannot create a consistent MRO`, your base-class order contradicts the
+  inheritance graph. Reorder bases or flatten the hierarchy.
+
+## Anti-patterns and gotchas
+
+- **Reading `super()` as "the parent."** It is the next MRO entry of the concrete class, often
+  a sibling mixin. Java intuition fails here and produces bugs that are hard to trace.
+- **Forgetting `super().__init__()`.** Python does not auto-chain constructors. Base init
+  silently never runs and attributes go missing far from the cause.
+- **A mixin that omits `super()` in an overridden method.** It silently severs the cooperative
+  chain, so every class after it in the MRO is skipped.
+- **Mixins listed last, or stateful.** Listed last, they land late in the MRO and get
+  overridden, so the mixin appears to do nothing; mixins go first. With `__init__` or
+  attributes they fight the constructor chain, so keep mixins stateless and push state into the
+  concrete class.
+- **Subclassing `dict`, `list`, or `str` directly.** Built-in C methods ignore your overrides.
+  Use `collections.User*`.
+- **Inheriting for reuse when the relationship is "uses-a".** If it is not genuinely "is-a",
+  that is composition (ch. 11) or DI (ch. 25) in the guise of inheritance, and it will couple
+  you.
+- **Deep MI trees you wrote yourself.** Reading framework MI is fine; authoring four-level
+  diamond hierarchies is a maintenance liability that nobody can reason about.
+
+## Practice
+
+1. **MRO forensics.** Define `Service(LoggingMixin, TimestampMixin, BaseService)` and
+   `Service2(TimestampMixin, LoggingMixin, BaseService)`. Print both `__mro__` values, call
+   `create` on each, and explain, in terms of the MRO, why the log line and `created_at` appear
+   in different orders. Then remove `super().create()` from `TimestampMixin` and observe exactly
+   which classes stop running.
+
+2. **Builtin versus UserDict.** Implement `CaseInsensitiveHeaders` for an HTTP service, once
+   subclassing `dict` and once `collections.UserDict`, with a test that does `update()` and
+   `__init__` with mixed-case keys. Show that the `dict` version fails to fold keys on `update`
+   and init, that the `UserDict` version works, and explain why.
+
+3. **Mixin to composition refactor.** Reimplement `OrderService`'s timestamping and logging as
+   injected collaborators (a `Clock` protocol and a `Logger`) passed into the constructor
+   instead of mixins (ch. 25). Compare lines of code, ease of unit-testing the timestamp logic
+   in isolation, and what happens when a teammate adds a third concern. Argue which you would
+   ship.
+
+Next: [16. Operator Overloading and Sequences](16-operator-overloading.md)
