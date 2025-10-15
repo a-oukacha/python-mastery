@@ -136,3 +136,72 @@ df = pd.DataFrame({
     "tokens": [12, 340, 58, 901],
     "doc_id": ["a", "b", "c", "d"],
     "text":   ["Hello", "  WORLD ", "café", "RAG"],
+})
+
+# Vectorized column math — operates on the whole Series in C, like a + b above:
+df["log_tokens"] = np.log1p(df["tokens"])      # one vectorized call
+df["is_long"]    = df["tokens"] > 100          # boolean Series, no loop
+
+# Vectorized string ops via the .str accessor (recall ch06 — Unicode-aware):
+df["clean"] = df["text"].str.strip().str.lower()   # strip + lowercase, vectorized
+
+# Filtering with a boolean mask, not a loop:
+long_docs = df[df["tokens"] > 100]
+```
+
+Avoid `iterrows` and `apply` when a vectorized op exists. `df.apply(f, axis=1)` and `for _, row in
+df.iterrows():` run a Python-level loop over rows, the pandas equivalent of the cardinal mistake. Reach
+for them only when there is genuinely no vectorized form, which is rare.
+
+---
+
+## In practice: vectorizing a RAG retrieval core
+
+Consider the retrieval step of a RAG system (see `../llm-architecture-patterns-home/`). You have an embedding
+matrix `E` of shape `(N, D)`, with `N` chunks each a `D`-dim vector, and a query vector `q` of shape
+`(D,)`. You want the top-k chunks by cosine similarity. Here is the Java-reflex version against the
+vectorized version, with timings.
+
+```python
+import numpy as np, time
+
+rng = np.random.default_rng(0)
+N, D = 50_000, 768                       # 50k chunks, 768-dim embeddings (float32 — half the RAM)
+E = rng.random((N, D), dtype=np.float32)
+q = rng.random(D).astype(np.float32)
+
+# --- The cardinal sin: a Python loop over the matrix (Java muscle memory) ---
+def cosine_loop(E, q):
+    qn = q / np.linalg.norm(q)
+    sims = np.empty(len(E), dtype=np.float32)
+    for i in range(len(E)):              # <-- 50,000 interpreter iterations
+        row = E[i]
+        sims[i] = row @ qn / np.linalg.norm(row)
+    return sims
+
+# --- The vectorized version: push the whole thing into C ---
+def cosine_vectorized(E, q):
+    En = E / np.linalg.norm(E, axis=1, keepdims=True)   # normalize every row, broadcast
+    qn = q / np.linalg.norm(q)
+    return En @ qn                       # (N, D) @ (D,) -> (N,)  one matmul = N dot products
+
+t0 = time.perf_counter(); s1 = cosine_loop(E, q);       t_loop = time.perf_counter() - t0
+t0 = time.perf_counter(); s2 = cosine_vectorized(E, q); t_vec  = time.perf_counter() - t0
+
+print(f"loop:       {t_loop*1000:8.1f} ms")
+print(f"vectorized: {t_vec*1000:8.1f} ms   ({t_loop/t_vec:.0f}x faster)")
+assert np.allclose(s1, s2, atol=1e-5)    # same answer
+
+# Top-k retrieval — argpartition (O(N)) beats full sort for k << N:
+k = 5
+top = np.argpartition(-s2, k)[:k]        # indices of the k largest, unsorted
+top = top[np.argsort(-s2[top])]          # then sort just those k
+print("top-k chunk ids:", top, "scores:", s2[top])
+```
+
+A typical result is that the loop runs in hundreds of milliseconds while the vectorized matmul runs in a few,
+a 50 to 100 times gap on the same hardware for the same answer. The vectorized form is also one line of intent
+("normalize rows, then matmul"), which is the real architectural payoff: it reads as the math.
+
+### The NLP front of the pipeline: tokenize, embed, batch
+
