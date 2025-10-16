@@ -225,3 +225,78 @@ class Conversation:
         return "\n".join(f"{m.role:>9}: {m.content}" for m in self._messages)
 
     # --- integration helpers built ON TOP of the protocol ---
+    def to_api(self) -> list[dict]:
+        return [{"role": m.role, "content": m.content} for m in self]   # `for m in self` uses __getitem__
+```
+
+```python
+convo = Conversation("You are a terse assistant.")
+convo.add("user", "Capital of France?")
+convo.add("assistant", "Paris.")
+convo.add("user", "Of Japan?")
+
+len(convo)                      # 4
+convo[-1].content               # 'Of Japan?'        -> last turn
+convo[1:]                       # [Message(user…), Message(assistant…), Message(user…)]  -> drop system
+"system" in convo              # True
+user_turns = [m for m in convo if m.role == "user"]     # iterable -> comprehensions just work
+print(convo)                    # human-readable transcript via __str__
+convo                           # Conversation(model='claude-opus-4', turns=4)  via __repr__
+
+# The payoff: the stdlib operates on your type with no adapters.
+import json
+json.dumps(convo.to_api())      # serialize for the HTTP call
+last_two = convo[-2:]           # context-window trimming is a slice
+```
+
+Notice that you never wrote iteration, slicing, or negative-index logic. You wrote two methods
+(`__len__` and `__getitem__`), gained the entire sequence experience, then layered domain methods
+(`add`, `to_api`) on top. The context-window trim, a real LLM concern, is a slice.
+
+---
+
+## Tiered notes
+
+**Senior developer.** The data model is the framework you implement against. Before adding a named
+method like `.size()`, `.count()`, or `.get_item(i)`, ask whether there is a dunder for it. There
+almost always is, and using it means `len()`, `[]`, `for`, `in`, `sorted()`, `reversed()`,
+`random.choice()`, comprehensions, and unpacking all become available at once. Reach for the protocol
+rather than a bespoke method name. Write `__repr__` first, and make it look like the constructor call.
+
+**Operations and platform.** `__repr__` is your observability surface. When a `Conversation` lands in
+a stack trace, a `logger.exception`, or a Sentry breadcrumb, what you see is its `__repr__`. A default
+`<Conversation object at 0x7f...>` is a debugging dead end during an incident; a good `__repr__`
+(`turns=4, model=...`) is a diagnosis. Make `__repr__` cheap and side-effect-free, because it is
+called in hot logging paths and by the debugger on every frame, and never dump full message contents
+in it (to avoid PII and prompt leakage in logs); summarize instead.
+
+**Architecture.** Structural (protocol) polymorphism versus Java's nominal (interface) polymorphism is
+a consequential architectural choice. Nominal contracts are explicit and tool-enforced but require you
+to own or wrap every type. Protocols let any conforming object plug in, including third-party types
+you cannot modify, which is why Python composes libraries so readily, and also why the contract lives
+in docs, tests, and `typing.Protocol` (ch. 14) instead of the compiler. Decide per boundary: enforce
+with `Protocol` and a type checker at module edges, and lean on duck typing internally.
+
+**Applied to ML and LLM systems.** Make your LLM domain type speak the model's language rather than
+the bytes'. For a `TokenizedDoc`, `len(doc)` should return the token count, and `doc[a:b]` should
+return a windowed sub-document, so context-budget code reads exactly like list-trimming: `if len(doc)
+> MAX: doc = doc[:MAX]`. The data model lets the unit of measurement be tokens everywhere `len` and
+slicing appear, instead of leaking `count_tokens()` and `slice_tokens()` calls throughout your
+pipeline.
+
+```python
+class TokenizedDoc:
+    """A document measured in tokens. len() = token count; slicing = context window."""
+
+    def __init__(self, tokens: list[int], *, model: str = "claude-opus-4"):
+        self._tokens = tokens          # already encoded by your tokenizer
+        self.model = model
+
+    def __len__(self) -> int:          # len(doc) == TOKEN count, not characters
+        return len(self._tokens)
+
+    def __getitem__(self, key: int | slice) -> "TokenizedDoc | int":
+        if isinstance(key, slice):     # doc[a:b] -> a sub-window, same type
+            return TokenizedDoc(self._tokens[key], model=self.model)
+        return self._tokens[key]       # doc[i] -> a single token id
+
