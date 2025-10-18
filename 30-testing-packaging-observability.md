@@ -257,3 +257,89 @@ RUN uv sync --frozen --no-dev          # reproducible deps from the lockfile
 
 FROM python:3.12-slim AS runtime
 WORKDIR /app
+COPY --from=builder /app/.venv /app/.venv
+COPY myservice ./myservice
+ENV PATH="/app/.venv/bin:$PATH"
+EXPOSE 8000
+# gunicorn manages N uvicorn workers — the production WSGI/ASGI manager
+CMD ["gunicorn", "myservice.app:app", "-k", "uvicorn.workers.UvicornWorker", \
+     "-w", "4", "-b", "0.0.0.0:8000"]
+```
+
+For 12-factor config, read everything from the environment (ch. 25's `BaseSettings`) and never bake
+secrets into the image. `gunicorn -w 4` is comparable to a Tomcat worker pool; one uvicorn worker per core is the
+usual starting point (see [../kube-vllm-home/](../kube-vllm-home/) for the GPU-serving sizing details).
+
+### Instrument: OpenTelemetry traces and metrics with a health route
+
+```python
+# myservice/observability.py
+from opentelemetry import trace, metrics
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
+
+def init_telemetry(service_name: str = "classify-svc") -> None:
+    resource = Resource.create({"service.name": service_name})
+    provider = TracerProvider(resource=resource)
+    provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))  # → collector
+    trace.set_tracer_provider(provider)
+
+tracer = trace.get_tracer(__name__)
+meter = metrics.get_meter(__name__)
+REQUESTS = meter.create_counter("classify.requests")          # golden signal: traffic
+LATENCY = meter.create_histogram("classify.latency_ms")       # golden signal: latency
+```
+
+```python
+# in the endpoint — a span + the golden-signal instruments
+@app.post("/classify", response_model=Res)
+async def classify(req: Req, llm: LLMClient = Depends(get_llm)) -> Res:
+    with tracer.start_as_current_span("classify") as span:    # like @NewSpan / @Observed
+        span.set_attribute("text.len", len(req.text))
+        REQUESTS.add(1)
+        label = await llm.classify(req.text)
+        span.set_attribute("label", label)
+        return Res(label=label)
+
+@app.get("/health")          # liveness: am I up?  (vs Actuator /actuator/health)
+async def health(): return {"status": "ok"}
+
+@app.get("/ready")           # readiness: can I serve? (deps reachable)
+async def ready(resp: Response, llm: LLMClient = Depends(get_llm)):
+    if await llm.ping():
+        return {"status": "ready"}
+    resp.status_code = 503
+    return {"status": "not ready"}
+```
+
+`opentelemetry-instrumentation-fastapi` auto-creates a span per request, the Micrometer-auto-config
+analogue. The manual span adds domain attributes that auto-config never knows, such as the label and the token
+count. Liveness versus readiness is the same split Kubernetes probes expect.
+
+---
+
+## Tiered notes
+
+**Senior developer.** The patch-target rule is firm: patch where a name is looked up,
+not where it is defined (`from x import f` then `f()` implies patching `module_under_test.f`). Prefer
+`dependency_overrides` over `monkeypatch` for FastAPI deps, because it is the framework's own seam and
+survives import-structure refactors. Keep tests as plain functions, and group them with classes only for
+shared fixtures, not out of JUnit habit.
+
+**Operations and platform.** Build `--frozen` from `uv.lock` for reproducibility (the
+`mvn dependency:lock` discipline), run non-root, and never write `ENV ANTHROPIC_API_KEY=...` in the
+Dockerfile, since it persists in layer history. Export OpenTelemetry to a collector, not a vendor SDK, so you
+can re-route backends without redeploying. Track the four golden signals (latency, traffic, errors,
+and saturation) as your dashboard spine.
+
+**Architecture.** The absence of Actuator is a feature: health and readiness semantics are yours, so make
+`/ready` verify what "ready to serve" means (model loaded, DB reachable) instead of reflexively
+returning 200. Standardize OpenTelemetry so one trace spans the gateway, this service, and the model backend;
+that distributed trace pays for itself at the first latency spike, when you can see which hop is responsible. Treat the
+mocking seams (`dependency_overrides`, `get_llm`) as architecture, because a clean seam is what lets you
+test without the model at all.
+
+**Applied to ML and LLM systems.** LLM output is non-deterministic, so never write `assert resp == "exact text"`.
+Test the contract, not the prose. In unit tests, mock the model to return a fixed reply and
