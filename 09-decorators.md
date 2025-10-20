@@ -344,3 +344,90 @@ class PermanentError(Exception): ...   # 4xx / refusal — never retry
 
 def retry_llm(max_attempts: int = 5, base: float = 0.5, cap: float = 8.0):
     def decorator(func):
+        @functools.wraps(func)
+        def wrapper(*args, **kwargs):
+            for attempt in range(1, max_attempts + 1):
+                try:
+                    return func(*args, **kwargs)
+                except PermanentError:
+                    raise                                    # give up immediately
+                except TransientError:
+                    if attempt == max_attempts:
+                        raise
+                    backoff = min(cap, base * 2 ** (attempt - 1))
+                    delay = backoff * (0.5 + random.random())   # full jitter
+                    print(f"  transient; retry {attempt} in {delay:.2f}s")
+                    time.sleep(delay)
+        return wrapper
+    return decorator
+
+@retry_llm()
+def call_model(prompt: str) -> str:                          # stand-in SDK call
+    if random.random() < 0.6:
+        raise TransientError("429 rate limit")
+    return f"answer for: {prompt[:20]}"
+
+print(call_model("summarize the Q3 report"))
+```
+
+Pair this with `@functools.lru_cache` innermost (as in the example above) so that identical prompts
+never pay the API twice. Caching is the cheapest reliability and cost improvement an LLM service has.
+
+## Senior reflexes
+
+- When you need a cross-cutting concern on a function, use a decorator. This covers logging, timing, auth, retry,
+  caching, rate-limiting, and feature flags. If you are copy-pasting a try/except retry block, stop and
+  extract a decorator.
+- When writing any decorator, `@functools.wraps(func)` is the first line of the wrapper, always.
+  For class-based decorators, use `functools.update_wrapper(self, func)`.
+- When a decorator needs arguments, use three levels, and remember the parentheses at the call site:
+  `@retry()`, not `@retry`.
+- When stacking, ask what each layer sees. Put caching innermost (to skip work), metrics
+  outermost (to measure everything), and auth above caching (so you do not serve cached data to an unauthorized
+  caller).
+- When a decorator behaves strangely at startup, remember it runs at import. A `print` or a debugger
+  breakpoint in the decorator body (not the wrapper) fires once per decorated function, during
+  import.
+- When you need per-call state (a counter or breaker), use a class-based decorator with `__call__`.
+
+## Anti-patterns and gotchas
+
+- Forgetting `@wraps`. The symptom is that logs say `wrapper` everywhere, `help()` is useless, FastAPI
+  generates a broken OpenAPI schema, and pytest cannot name your test. The fix is to add `functools.wraps`.
+- `@retry` without parentheses on a factory. `@retry` passes your function as the first positional
+  argument (`max_attempts`), and the "decorator" returns something unexpected, usually a confusing `TypeError` at
+  call time. Factories must be invoked: `@retry()`.
+- Doing I/O at import time inside the decorator body. Opening DB or HTTP connections in the
+  decorator (not the wrapper) runs them during import. This slows startup, turns a runtime error into an
+  import crash, and breaks in CI where the resource is not available. Keep import-time work pure.
+- `lru_cache` on methods or on unhashable arguments. Caching a bound method leaks `self` and pins
+  instances in memory (a memory leak); unhashable arguments (`list`, `dict`) raise `TypeError`. Use
+  `cached_property` for per-instance memoization.
+- Mutable default arguments leaking through the factory. `def retry(exceptions=[])` shares one
+  list across every decoration, the same mutable-default trap as anywhere (ch08). Use a tuple
+  default, or `None` and assign inside.
+- Assuming the annotation mental model. This means expecting a framework to read your decorator's
+  arguments later. There is no later; it already ran. The decorator's effect is baked in at import.
+- Wrong stacking order. `@timed` below `@retry` measures one attempt, not the total; auth
+  below caching serves cached responses to unauthenticated callers. Order is correctness, not
+  style.
+
+## Practice
+
+1. **`@timeout` decorator (microservice).** Write a parametrized `@timeout(seconds=2.0)` that raises
+   `TimeoutError` if the wrapped function runs too long (use a thread with `concurrent.futures`, or
+   `signal.alarm` for the synchronous main-thread case). Stack it correctly with your `@retry` so that a single
+   slow attempt times out and retries, and confirm with a function that sleeps randomly.
+
+2. **Registration router (microservice).** Build a `@route("/embed", method="POST")` decorator
+   factory that registers handlers into a `dict` keyed by `(method, path)` at import time, a
+   minimal Flask or FastAPI-style router. Then write a `dispatch(method, path, body)` function that
+   looks up and calls the handler. Prove the registration happens at import by printing the registry
+   before any request.
+
+3. **Redis-backed `@cache` (LLM service).** Replace the in-process `lru_cache` on `complete()` with
+   a custom `@cache(ttl=300)` decorator factory that hashes the prompt to a key, checks Redis
+   (`fakeredis` is fine for the exercise), returns the cached completion on hit, and stores on miss
+   with a TTL. Discuss why this belongs innermost in the stack and what `@wraps` buys you here.
+
+Next: [10. Type Hints and Static Typing](10-type-hints.md)
