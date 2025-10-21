@@ -276,3 +276,72 @@ def preprocess(prompt: str, pipeline: list[str]) -> str:
     for name in pipeline:                                  # Chain-of-Responsibility, as a list
         prompt = STEPS[name](prompt)
     return prompt
+
+print(preprocess("  user@host  ", ["strip", "redact"]))   # 'user[at]host'
+```
+
+Three GoF patterns, Strategy, Command, and Chain-of-Responsibility, are all served by functions in a dict. The design intent is intact and the class hierarchy is gone.
+
+## Tiered notes
+
+**Senior developer.** A useful test: a class with one method and no meaningful state is a function wearing a costume. Collapse it. Conversely, `Callable[[Order], Decimal]` is a perfectly good interface. Type hints are your contract here, and `typing.Protocol` lets you name a richer callable signature when you need to. Do not reintroduce an ABC just to feel type-safe; the function signature already is.
+
+**Operations and platform.** Registries fill at import time, so the module defining the strategies must actually be imported for them to enroll. A common "my plugin is not showing up" bug is an unimported module. For plugin discovery across packages, prefer `importlib.metadata.entry_points()` over scanning `globals()`: entry points are declared in `pyproject.toml`, discovered without importing every candidate, and survive packaging. Make the registry's contents observable by logging `sorted(ROUTES)` at startup, so a missing policy is visible in the boot log rather than at the first 500.
+
+**Architecture.** Collapsing Strategy to a function does not remove dependency injection; it changes its grain. A module-level dict is fine when wiring is static and dependencies are pure. The moment a policy needs an injected client (a metrics sink, a feature-flag service, a per-request DB session), you are back to passing dependencies in, by way of closures, `functools.partial`, or a class with a constructor. Do not let "functions collapse patterns" become "a global mutable dict is my architecture." The registry is a seam; treat it as one. The Java contrast cuts both ways: Spring's IoC container gives you scopes, lifecycle callbacks, and proxying that a bare dict does not, and when you need those, the class-plus-container model still wins (ch15).
+
+**Applied to ML and LLM systems.** A model router is Strategy in an LLM setting: a dict of policy functions, each mapping a request to a model id, with the policy chosen at runtime from configuration. There is no `RoutingStrategy` interface and no DI container. Cost-, latency-, and quality-optimized routing are three plain functions in `ROUTING: dict[str, Callable[[Request], str]]`. Swap the active policy by changing a config string rather than by rewiring the graph.
+
+```python
+from dataclasses import dataclass
+from typing import Callable
+
+@dataclass(frozen=True)
+class Request:
+    prompt: str
+    hard: bool          # caller's difficulty hint
+
+# each policy maps a request -> a model id (Strategy as a function)
+ROUTING: dict[str, Callable[[Request], str]] = {
+    "cost":    lambda r: "claude-haiku-4-5",                                  # always cheapest
+    "quality": lambda r: "claude-opus-4-8",                                   # always strongest
+    "balanced": lambda r: "claude-opus-4-8" if r.hard else "claude-haiku-4-5",  # mix by difficulty
+}
+
+def route(req: Request, policy: str = "balanced") -> str:
+    return ROUTING[policy](req)                  # look up the strategy, call it
+
+req = Request("Summarize this 200-page filing.", hard=True)
+print(route(req, "cost"))       # claude-haiku-4-5
+print(route(req, "balanced"))   # claude-opus-4-8  (hard=True)
+print(route(req, "quality"))    # claude-opus-4-8
+```
+
+Adding a budget-aware policy uses the closure technique from the *In practice* section: a factory returning a configured `Callable[[Request], str]` that you drop into `ROUTING` at wiring time. The registry is the seam. Keep it append-only at import, log `sorted(ROUTING)` at startup, and a missing policy shows up in the boot log rather than the first 500.
+
+## Senior reflexes
+
+- When you see `interface X { R doIt(C); }`, reach for a function. A single-method interface is a `Callable`. Do not port the interface; port the signature.
+- When you need N interchangeable behaviors selectable by name, use a registry dict plus a `@register` decorator, not an enum-to-class switch or a factory hierarchy.
+- When behavior needs configuration, use a closure or `functools.partial`, not a builder class. `under_budget(5.0)` returns a ready-to-use, pre-configured strategy.
+- When type-driven branching grows into an `if isinstance(...)` ladder, use `@singledispatch`. It is open for extension, the dispatch is declarative, and new types register from anywhere.
+- When a command genuinely needs to hold state (undo history, accumulated configuration), make a class callable rather than threading state through closures by hand.
+
+## Anti-patterns and gotchas
+
+- **Porting the Java class hierarchy verbatim.** Translating `Promotion` (abstract) plus three subclasses into a Python ABC plus three subclasses compiles and is idiomatic Java, but it is three times the code with no benefit when the strategies are stateless. Collapse to functions first; reach for the class only when state appears.
+- **The forgotten registration import.** Your `@policy("cost")` decorator only runs when its module is imported. If nothing imports `routing.policies`, `ROUTES` is empty and `route()` raises `unknown policy`. The fix is explicit imports in your package `__init__`, or entry-point discovery. Never assume a file gets loaded.
+- **A global mutable registry as a god object.** A module-level dict mutated from everywhere is convenient until two test cases pollute each other's state, or import order changes which policy wins. Keep registries append-only at import time; never mutate them at request time.
+- **`self.promotion(self)` confusion.** When a strategy is an attribute that holds a function rather than a method, you call it as `self.promotion(self)`. Python does not auto-bind `self` to a plain function stored on an instance, because there is no descriptor involved. Forgetting the explicit argument is a common `TypeError`.
+- **Closures sharing a loop variable.** Building policies in a loop, each closing over the loop variable, gives every closure the last value. Bind it with a default argument (`lambda m=m: ...`) or `functools.partial`. This is covered in ch08 on first-class functions.
+- **Reaching for a class because it feels more structured.** State, configuration, or lifecycle justify a class. An impression of being more enterprise does not. If you cannot name the instance state, you wanted a function.
+
+## Practice
+
+1. **Refactor a Java-shaped router.** Start from a `RoutingStrategy` ABC with three concrete subclasses (cost, latency, quality). Collapse it to functions plus a `@policy` registry as in the *In practice* section. Then add a `composite` policy that chains two policies (filter by latency, then pick cheapest), implemented as a higher-order function that takes two policies and returns a new one. Cross-check against LLM ch12 routing.
+
+2. **Open the pipeline with `singledispatch`.** Build a `normalize` generic function for an NLP pipeline that dispatches on input type: `str` (lowercase and strip), `list[str]` (normalize each), and `bytes` (decode UTF-8 then normalize). Register a handler for a `dict` payload from a separate module to prove the pattern is open for extension without editing the original.
+
+3. **Command with undo.** Implement a `MacroCommand`-style callable for a document-editing service where each command is a `(do, undo)` pair of functions. The macro's `__call__` runs all the `do` functions and pushes the `undo` functions onto a stack; add an `.undo()` method that pops and runs them in reverse. Decide deliberately which parts are functions and which earn the class (ch15).
+
+Next: [12. Building a Pythonic Object](12-pythonic-object.md)
