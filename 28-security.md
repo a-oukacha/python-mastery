@@ -225,3 +225,79 @@ def verify_external(token: str) -> dict:
     return jwt.decode(
         token, signing_key.key,
         algorithms=["RS256"],            # PIN to asymmetric — never accept HS256 from an IdP
+        audience=AUDIENCE,
+        issuer=ISSUER,
+        leeway=30,                       # small clock-skew tolerance
+    )
+```
+
+**OAuth2 flows you will meet** (OIDC is OAuth2 plus an identity layer, the `id_token`):
+
+| Flow | Who | Use it for |
+|---|---|---|
+| Authorization Code (with PKCE) | human in a browser, SPA, or mobile | end-user login; PKCE replaces the deprecated implicit flow |
+| Client Credentials | service to service, no user | your gateway calling another internal service; `sub` is the client |
+| Password (ROPC) | trusted first-party only | legacy and CLI; discouraged, and to be avoided for third parties |
+
+```
+client ──login──▶ [Keycloak/Auth0]  (Authorization Code + PKCE)
+                       │ issues RS256 access_token (+ id_token for OIDC)
+   Authorization: Bearer <jwt>
+        │
+        ▼
+   [LLM gateway]  get_current_user → verify_external() via JWKS
+        │            ├─ valid + scope "chat:invoke" ─▶ check per-tenant quota ─▶ call model
+        │            └─ bad sig / exp / aud / scope ─▶ 401 / 403
+```
+
+**Per-tenant quotas and keys** are the gateway pattern. The `tenant`, drawn from the Keycloak `azp` or
+a custom claim, identifies the organization. You enforce per-tenant rate limits and budgets off that
+claim, and you route to the tenant's own upstream model key. This makes the auth boundary serve double
+duty as the multi-tenancy and guardrail boundary (see `../llm-architecture-patterns-home/`).
+
+```python
+async def tenant_guard(user: Annotated[dict, Depends(lambda t=Depends(oauth2_scheme): verify_external(t))]):
+    tenant = user.get("tenant") or user["azp"]
+    if await quota_exceeded(tenant):      # Redis token-bucket, etc.
+        raise HTTPException(429, "Tenant quota exceeded", headers={"Retry-After": "60"})
+    return tenant
+```
+
+---
+
+## Tiered notes
+
+**Senior developer.** The scope string is space-delimited by OAuth2 convention
+(`"chat:invoke models:read"`) rather than a JSON array, so use `claims["scope"].split()`. Keycloak puts
+realm roles under `realm_access.roles` and client roles under `resource_access.<client>.roles`, while
+Auth0 uses a `permissions` array or custom-namespaced claims. Inspect a real token from your IdP, by
+decoding it at jwt.io only for non-secret development tokens, before writing the claim-extraction code,
+because the shape differs per IdP.
+
+**Operations and platform.** Secrets never live in code or images. Use a secrets manager (Vault, AWS or
+GCP Secrets Manager, or Kubernetes Secrets with sealed-secrets) and inject at runtime via environment
+variables or mounted files, loaded with `pydantic-settings` (ch.13). Rotate the HMAC `SECRET` and any
+IdP client secret on a schedule. CORS is set with `CORSMiddleware`: pin `allow_origins` to explicit
+domains, and never combine `["*"]` with `allow_credentials=True`, which the browser rejects and which
+is a known trap. Rate limiting belongs at the edge (API gateway, Envoy, or nginx) for blunt protection,
+plus app-level per-tenant limits for fairness; `slowapi` covers the in-process case.
+
+**Architecture.** Be a resource server, not an authorization server. Rolling your own token issuance,
+refresh-token rotation, MFA, and account recovery is a multi-year liability, so buy it, with self-hosted
+Keycloak or managed Auth0 or Entra. Your services validate JWTs via JWKS and enforce scopes, and the
+identity lifecycle is the IdP's problem. Keep access tokens short-lived (5 to 15 minutes) and stateless,
+requiring no database lookup to validate, so that any service can verify independently. That
+statelessness is what lets JWT-bearer scale across a fleet of microservices.
+
+**Applied to ML and LLM systems.** An LLM endpoint has two security properties the classic resource
+server does not. First, an unmetered LLM route is a budget incident waiting to happen: authentication
+gets you the tenant, but you must also cap token spend per tenant rather than request count, because one
+prompt can cost a thousand times more than another. Make the quota check a dependency, the same as the
+scope check. Second, the model is an untrusted boundary, so never execute tool calls it emits blindly.
+Prompt injection means model output is data, not commands, so validate every requested tool against a
+server-side allowlist before you run it.
+
+```python
+from typing import Annotated
+from fastapi import Depends, HTTPException, status
+
