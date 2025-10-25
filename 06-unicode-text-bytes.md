@@ -128,3 +128,67 @@ print(normalize('NFKC', 'µ') == normalize('NFKC', 'μ'))   # True (micro sign -
 print(normalize('NFKC', '½'))                 # '1⁄2'   (changes meaning/format -> never store)
 print(normalize('NFKC', '４²'))                # '42'    (fullwidth + superscript collapse)
 ```
+
+```python
+# --- caseless matching and removing diacritics -----------------------------
+# casefold() is stronger than lower() for matching (handles ß -> ss, µ -> μ)
+print('STRASSE'.casefold() == 'Straße'.casefold())   # True
+
+def fold_equal(a: str, b: str) -> bool:
+    """Caseless, accent-aware equality — the right comparison for user input."""
+    return normalize('NFC', a).casefold() == normalize('NFC', b).casefold()
+
+# Strip diacritics: decompose, drop combining marks, recompose
+def shave_marks(txt: str) -> str:
+    norm = normalize('NFD', txt)                       # split base + marks
+    shaved = ''.join(c for c in norm if not combining(c))
+    return normalize('NFC', shaved)
+
+print(shave_marks('açaí café'))   # 'acai cafe'
+```
+
+```python
+# --- code points vs grapheme clusters vs bytes: the len() trap -------------
+rocket = '🚀'
+print(len(rocket))                # 1   code point  (Java: "🚀".length() == 2, UTF-16!)
+print(len(rocket.encode('utf-8')))# 4   bytes
+
+flag = '🇫🇷'                       # France flag = TWO regional-indicator code points
+print(len(flag))                  # 2   code points, but ONE grapheme (one glyph)
+
+family = '👨‍👩‍👧'                  # man + ZWJ + woman + ZWJ + girl
+print(len(family))                # 5   code points, ONE grapheme on screen
+
+cafe_nfd = 'café'           # 'café' decomposed
+print(len(cafe_nfd))              # 5   code points, 4 graphemes the user sees
+```
+
+## In practice: NLP preprocessing before tokenization and embedding
+
+Consider a multilingual RAG service. Users paste text from Word, mobile keyboards, PDFs, and web
+pages, so the same word arrives as several different byte and code-point sequences (NFC vs NFD,
+smart quotes, fullwidth digits, stray BOM). Two problems follow: dedup and cache keys miss, and the
+token-budget math is wrong because you counted characters rather than tokens.
+
+```python
+import unicodedata
+
+def clean_for_pipeline(text: str) -> str:
+    """Normalize multilingual user text BEFORE tokenization/embedding.
+
+    NFC (not NFKC): canonical, lossless, web-standard. NFKC would mangle '4²'->'42'.
+    We do NOT strip diacritics here — that changes meaning for non-English text.
+    """
+    text = text.replace('﻿', '')          # drop stray BOM (U+FEFF)
+    text = unicodedata.normalize('NFC', text)   # canonical, stable cache/dedup keys
+    # collapse exotic whitespace (NBSP, thin space) to plain spaces
+    text = ''.join(' ' if unicodedata.category(c) == 'Zs' else c for c in text)
+    return text.strip()
+
+# Cache/dedup key: casefold + NFC so 'Café' and 'café' map to one entry
+def cache_key(text: str) -> str:
+    return unicodedata.normalize('NFC', text).casefold()
+```
+
+The most damaging bug is truncating a prompt by character count to fit a context window:
+
