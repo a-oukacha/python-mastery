@@ -69,3 +69,73 @@ That self-return is why you can use `for` over an iterator directly.
 ```python
 from collections.abc import Iterator, Iterable
 print(isinstance(iter([]), Iterator))  # True
+print(isinstance([], Iterable))        # True
+print(isinstance([], Iterator))        # False  -- a list is iterable, not an iterator
+```
+
+### A generator function: the easy way
+
+Any function with `yield` is a generator factory. Calling it runs no code; it returns a paused
+generator object.
+
+```python
+def gen_AB():
+    print("start")
+    yield "A"
+    print("middle")
+    yield "B"
+    print("end")
+
+g = gen_AB()            # nothing printed yet — body hasn't run
+print(next(g))          # start \n A
+print(next(g))          # middle \n B
+print(next(g))          # end -> then StopIteration
+```
+
+Execution suspends at each `yield` and resumes on the next `next()`. Local state, including
+variables and loop position, is preserved between resumes. That is the state machine you would
+hand-code in Java, generated for you.
+
+### Lazy `Sentence`: only reads what is pulled (cf. ch04, sequences)
+
+```python
+import re, reprlib
+
+class Sentence:
+    def __init__(self, text):
+        self.text = text
+    def __repr__(self):
+        return f"Sentence({reprlib.repr(self.text)})"
+    def __iter__(self):
+        for match in re.finditer(r"\w+", self.text):  # finditer is lazy; findall is eager
+            yield match.group()
+
+print(list(Sentence("The quick brown fox")))  # ['The', 'quick', 'brown', 'fox']
+```
+
+`re.finditer` yields matches on demand; if the caller only takes the first word, the rest of the text
+is never scanned.
+
+### Generator expressions, genexp (cf. ch02, comprehensions)
+
+A genexp is a listcomp with parentheses: the same syntax, a lazy result. Use it for streaming, and
+use a listcomp only when you actually need the whole list in memory.
+
+```python
+nums = (x * x for x in range(1_000_000) if x % 2)  # builds nothing
+print(next(iter(nums)))   # 1 — first item computed on demand
+total = sum(x * x for x in range(1_000_000))        # drop the parens inside a call
+```
+
+### Infinite streams stay finite to use
+
+```python
+import itertools
+
+evens = (n for n in itertools.count(0, 2))          # 0,2,4,... forever
+first5 = list(itertools.islice(evens, 5))           # [0, 2, 4, 6, 8] — bounded slice
+```
+
+`count` never ends; `islice` is the lazy `LIMIT`. You can hold an infinite generator and only
+ever realize the slice you ask for.
+
