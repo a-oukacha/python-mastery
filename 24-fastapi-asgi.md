@@ -206,3 +206,72 @@ from pydantic import BaseModel, Field
 class ExtractRequest(BaseModel):
     document: str = Field(min_length=1, max_length=50_000)
     schema_name: Annotated[str, Field(pattern=r"^[a-z_]+$")] = "invoice"
+
+
+class InvoiceFields(BaseModel):
+    invoice_number: str
+    total: float = Field(gt=0)
+    currency: Annotated[str, Field(pattern=r"^(EUR|USD|GBP)$")]
+
+
+class ExtractResponse(BaseModel):
+    fields: InvoiceFields
+    model: str
+    latency_ms: int
+
+
+# ---- load the model client once, at startup ----
+
+clients: dict = {}
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    clients["model"] = await connect_model_client()      # one pooled async client
+    yield
+    await clients["model"].aclose()
+
+
+app = FastAPI(title="Extraction Gateway", version="1.0.0", lifespan=lifespan)
+
+
+# ---- the gateway endpoint ----
+
+@app.post("/extract", response_model=ExtractResponse, status_code=200, tags=["extraction"])
+async def extract(
+    req: ExtractRequest,
+    timeout_s: Annotated[float, Query(gt=0, le=30)] = 10.0,
+) -> ExtractResponse:
+    try:
+        raw, meta = await clients["model"].extract(           # async → stays on the loop (ch21)
+            document=req.document, schema=req.schema_name, timeout=timeout_s
+        )
+    except TimeoutError:
+        raise HTTPException(status_code=504, detail="Model call timed out")
+
+    # anti-corruption layer: the model's output is untrusted; validate it into the domain type.
+    try:
+        fields = InvoiceFields.model_validate(raw)            # Pydantic = the semantic guard
+    except ValueError as e:
+        raise HTTPException(status_code=502, detail=f"Model returned invalid shape: {e}")
+
+    return ExtractResponse(fields=fields, model=meta.model, latency_ms=meta.latency_ms)
+```
+
+What this provides without extra work: a 422 on a malformed request (for example `document=""`), an enforced `currency` enum on the way out via `response_model`, an interactive `/docs` page with both schemas, and a machine-readable `/openapi.json` that your Java clients can generate code against. This is the same contract-first flow you would get from springdoc, except that the contract is the code.
+
+```bash
+curl -X POST localhost:8000/extract \
+  -H 'content-type: application/json' \
+  -d '{"document": "INV-42 total 119.00 EUR", "schema_name": "invoice"}'
+# {"fields": {"invoice_number":"INV-42","total":119.0,"currency":"EUR"}, "model":"...", "latency_ms":243}
+```
+
+---
+
+## Tiered notes
+
+**Senior developer.** Use `Annotated[T, Query(...)]` and `Annotated[T, Path(...)]` rather than the older `q: str = Query(...)` default-value form. `Annotated` keeps the type and the metadata separate, works with the type checker, and is the idiom FastAPI's own docs now lead with. Let `response_model` (or a typed return annotation) define the output; do not hand-build dicts when a Pydantic model is available.
+
+**Operations and platform.** Uvicorn is the ASGI server, the async analogue of Tomcat. In development, use `uvicorn main:app --reload`. In production, run Uvicorn workers under Gunicorn or `uvicorn --workers N` for multi-process scaling: one event loop per worker, so workers provide the CPU parallelism that a single loop cannot (the GIL story, ch19). Put it behind a real proxy, and drain gracefully via the shutdown half of `lifespan`. `/health` should be cheap and should not touch the model.
+
