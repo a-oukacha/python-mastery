@@ -231,3 +231,80 @@ def complete(
     tasks.add_task(repo.save, user.id, body.text, out)         # persist off the hot path
     return ChatResponse(text=out)
 ```
+
+The handler reads as a dependency manifest. The signature shows that it needs an authenticated user,
+an LLM, a repository, settings, and a background-task queue. The session lifecycle is invisible at the
+call site but guaranteed by the `yield` provider. `BackgroundTasks` is itself dependency-injected and
+merges tasks declared anywhere in the tree.
+
+**Architecture.** Keep handlers thin: parse, delegate, return. Put the LLM orchestration in a
+`ChatService`, a plain class taking its dependencies as constructor arguments, and put persistence
+behind the `Repository`. `Depends` wires the outermost layer, the handler, while the service and
+repository below are ordinary Python objects you can construct and unit-test with no FastAPI involved.
+The DI boundary is the HTTP edge, not your whole codebase.
+
+---
+
+## Tiered notes
+
+**Senior developer.** Define each dependency once and export an `Annotated` alias such as `SessionDep`
+or `UserDep`. Routes then read `db: SessionDep` instead of repeating `Annotated[Session, Depends(...)]`
+everywhere, which avoids repetition and makes the alias the single place to change the provider. Prefer
+`Annotated[...]` over the legacy `db: Session = Depends(...)` default-value form. The `Annotated` style
+keeps the type honest, works as a reusable alias, and is the documented 3.10 and 3.12 idiom. Remember
+per-request caching: ask for the same dependency in five places and it runs once. Disable it with
+`Depends(provider, use_cache=False)` only when you genuinely need a fresh instance each time.
+
+**Operations and platform.** Singletons are your responsibility. A bare `Depends(OpenAI)` opens a new
+client, and a new connection pool, per request, which causes a latency and file-descriptor leak under
+load. Build expensive, stateful things once: use `@lru_cache` on the provider, or construct in
+`lifespan` and store on `app.state`, then have the provider read it back. Bind your SQLAlchemy engine
+and `sessionmaker` in `lifespan` so the pool is created at startup and disposed at shutdown.
+`yield` teardown runs after the response, so connection return to the pool is automatic, but only if
+you actually `yield` the session rather than returning it.
+
+**Architecture.** The dependency graph is your architecture diagram. Layer it so that handlers depend
+on services, services on repositories, repositories on the session, and everything on settings. Because
+resolution is by callable rather than by type, you can run two implementations side by side, such as a
+real `PromptRepository` and an in-memory one, without interface ambiguity. Defining the seam as a
+`Protocol` (ch.14) keeps the substitution honest and mypy-checked. There is no global container to
+reason about: the cost of a request's object graph is visible in the signatures it touches.
+
+**Applied to ML and LLM systems.** Inject the LLM client through `Depends` so every route shares one
+configured client, then, in evaluation and CI, swap it for a deterministic fake with
+`dependency_overrides`. That makes LLM-backed endpoints testable with no network, no token cost, and no
+nondeterminism, because the seam is the provider function rather than the model.
+
+```python
+from typing import Annotated, Protocol
+from fastapi import Depends, FastAPI
+from fastapi.testclient import TestClient
+
+class LLMClient(Protocol):                       # the seam: real client + fake both satisfy it
+    def complete(self, prompt: str) -> str: ...
+
+def get_llm() -> LLMClient: ...                  # prod: build/return the real configured client
+
+app = FastAPI()
+
+@app.post("/summarize")
+def summarize(text: str, llm: Annotated[LLMClient, Depends(get_llm)]) -> dict[str, str]:
+    return {"summary": llm.complete(f"Summarize: {text}")}
+
+class FakeLLM:                                    # deterministic stub for eval/CI
+    def complete(self, prompt: str) -> str:
+        return "FIXED-SUMMARY"
+
+def test_summarize_is_deterministic():
+    app.dependency_overrides[get_llm] = lambda: FakeLLM()
+    try:
+        r = TestClient(app).post("/summarize", params={"text": "long article"})
+        assert r.json()["summary"] == "FIXED-SUMMARY"   # no model call, no flakiness
+    finally:
+        app.dependency_overrides.clear()                # overrides leak across tests otherwise
+```
+
+---
+
+## Senior reflexes
+
