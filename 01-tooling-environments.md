@@ -66,3 +66,71 @@ uv python install 3.12 3.13
 uv python list
 ```
 
+### Scaffold a project
+
+```bash
+uv init payments-svc            # creates pyproject.toml, .python-version, README, src/, .gitignore
+cd payments-svc
+uv add httpx                    # add a runtime dep → updates pyproject.toml + uv.lock + .venv
+uv add --dev pytest mypy ruff   # add to the default "dev" dependency group
+uv run python -c "import httpx; print(httpx.__version__)"
+```
+
+That sequence created and populated a `.venv/` you never had to activate. `uv add` resolved the
+graph, wrote exact pins to `uv.lock`, and installed into the project env. This is the equivalent of
+editing `pom.xml` and running `mvn install`, in one command, in milliseconds.
+
+### `pyproject.toml`: the whole manifest in one file
+
+```toml
+[project]
+name = "payments-svc"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.34",
+    "pydantic>=2.9",
+    "httpx>=0.27",
+]
+
+# Dependency GROUPS (PEP 735) — Java's test/provided scopes. Not shipped to prod.
+[dependency-groups]
+dev = ["pytest>=8.3", "mypy>=1.13", "ruff>=0.8"]
+
+# The BUILD BACKEND — analogous to declaring the maven-compiler / shade plugin.
+# uv's own backend is fast; hatchling and setuptools are also common.
+[build-system]
+requires = ["uv_build>=0.8"]
+build-backend = "uv_build"
+
+# --- Tool config lives here too: one file, like a pom with plugin <configuration> ---
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+# Enable rule families: E/F=pyflakes+pycodestyle, I=import-sort (isort),
+# UP=pyupgrade, B=bugbear, SIM=simplify. Replaces Checkstyle+SpotBugs+isort.
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true            # the whole strict bundle: no untyped defs, no implicit Any, etc.
+warn_unused_configs = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+```
+
+One file holds metadata, runtime deps, dev deps, the build backend, and the config for three separate
+tools. In Maven that means `<dependencies>`, `<build><plugins>`, plus `checkstyle.xml`,
+`spotbugs-exclude.xml`, and `.editorconfig` scattered across the repo. Here it is `pyproject.toml`.
+
+### Lockfiles and reproducibility
+
+```bash
+uv lock        # resolve the full transitive graph → uv.lock (exact, cross-platform, hashed)
+uv sync        # make .venv EXACTLY match uv.lock (installs/removes as needed)
+uv sync --frozen   # CI: fail if lockfile is stale instead of re-resolving — reproducible builds
