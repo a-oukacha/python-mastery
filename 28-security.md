@@ -301,3 +301,79 @@ server-side allowlist before you run it.
 from typing import Annotated
 from fastapi import Depends, HTTPException, status
 
+# illustrative per-tenant token ledger (use Redis/Postgres in prod, not a dict)
+_TOKENS_USED: dict[str, int] = {}
+_TOKEN_CAP = 1_000_000  # tokens/day per tenant
+
+async def token_quota_guard(tenant: Annotated[str, Depends(tenant_guard)]) -> str:
+    used = _TOKENS_USED.get(tenant, 0)
+    if used >= _TOKEN_CAP:                          # cap SPEND, not just request count
+        raise HTTPException(status.HTTP_429_TOO_MANY_REQUESTS,
+                            f"Token quota exhausted ({used}/{_TOKEN_CAP})",
+                            headers={"Retry-After": "3600"})
+    return tenant
+
+def authorize_tool_call(name: str, allowed: set[str]) -> str:
+    # the model REQUESTS a tool; the server AUTHORIZES it — model output is never trusted to act
+    if name not in allowed:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, f"Tool not permitted: {name}")
+    return name
+
+print(authorize_tool_call("search_docs", {"search_docs", "list_models"}))  # search_docs
+```
+
+---
+
+## Senior reflexes
+
+- `algorithms=[...]` is always an explicit allow-list. Pass it on every `jwt.decode`. Omitting it or
+  trusting the token's header `alg` is the central JWT vulnerability.
+- For an external IdP, use RS256 and JWKS. The moment a token comes from Keycloak or Auth0, reach for
+  `PyJWKClient`, pin `RS256`, and verify `aud` and `iss`. Never use a shared secret with a third party.
+- For 401 versus 403: a missing or invalid token is a 401 (who are you?), while a valid token with a
+  missing scope is a 403 (you may not). Getting this wrong confuses clients and breaks retry logic.
+- When you see a route with no `Security` or `Depends(get_current_user)`, assume it is a bug until
+  proven intentionally public. There is no filter chain to catch you.
+- Reach for `Security(dep, scopes=[...])` rather than a bare `Depends` the moment authorization matters,
+  because it documents the requirement in OpenAPI and drives `SecurityScopes`.
+
+---
+
+## Anti-patterns and gotchas
+
+- **Algorithm confusion.** Accepting `alg` from the token header, or passing
+  `algorithms=["RS256","HS256"]`. An attacker re-signs an `HS256` token using your public RS256 key as
+  the HMAC secret and you validate it. Pin one asymmetric algorithm.
+- **Secrets in the JWT payload.** The payload is base64-encoded, not encrypted, so anyone can read it.
+  Include no passwords, no PII beyond an opaque id, and no API keys. Claims are signed, not hidden.
+- **No expiry or long-lived access tokens.** A token without `exp`, or a 30-day access token, is a
+  bearer credential you cannot revoke. The model is a short `exp` plus refresh tokens held by the IdP.
+- **Not verifying `aud` or `iss`.** A valid token for another service sails through if you only check
+  the signature. Always pin both, which is how you stop token reuse across services.
+- **Plaintext or fast-hash passwords.** Storing plaintext, or hashing with MD5 or SHA-256. Use `bcrypt`
+  or `argon2`, because a fast hash is brute-forced offline in hours.
+- **`allow_origins=["*"]` with credentials, or assuming CORS is a security boundary.** CORS is a browser
+  policy; it does not protect your API from non-browser clients. Authorization does.
+- **Forgetting deny-by-default.** Assuming the gateway protects everything. Each FastAPI route is public
+  unless it declares the dependency. Use a router-level `dependencies=[...]` for subtrees.
+
+---
+
+## Practice
+
+1. **JWKS resource server.** Stand up Keycloak locally with Docker, create a realm, client, and user,
+   and write a FastAPI dependency that validates the realm's RS256 tokens via `PyJWKClient`. Map
+   Keycloak `realm_access.roles` to FastAPI scopes and protect a `/admin` route requiring the `admin`
+   role. Verify with a `curl` carrying a real bearer token.
+
+2. **Algorithm-confusion exploit, defensively.** Mint an `HS256` token signed with the server's RS256
+   public key. Show that it is accepted by a deliberately broken decoder using
+   `algorithms=["RS256","HS256"]`, then show that it is rejected once you pin `algorithms=["RS256"]`.
+   Write the test that proves the fix.
+
+3. **LLM gateway with per-tenant quotas.** Extend the `/chat` route: extract `tenant` from the token,
+   enforce a Redis token-bucket quota per tenant, return `429` with `Retry-After` when exceeded, and
+   require the `chat:invoke` scope. Cross-link the multi-tenancy guardrail pattern in
+   `../llm-architecture-patterns-home/`.
+
+Next: [29. Async Workloads and Messaging](29-async-workloads.md)
