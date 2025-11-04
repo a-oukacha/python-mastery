@@ -421,3 +421,109 @@ async def get_service() -> ExtractionService:
 async def extract(req: ExtractRequest,
                   _claims: dict = Depends(verify_jwt),       # auth runs first
                   svc: ExtractionService = Depends(get_service)) -> ExtractResponse:
+    return await svc.run(req)                                # 422 auto on bad request shape (ch.13)
+
+@app.post("/extract/stream")
+async def extract_stream(req: ExtractRequest,
+                         _claims: dict = Depends(verify_jwt),
+                         svc: ExtractionService = Depends(get_service)) -> StreamingResponse:
+    async def event_source():                               # SSE token stream (ch.29)
+        async with svc.extractor.client.messages.stream(
+            model=settings.model_id, max_tokens=4096,
+            messages=[{"role": "user", "content": req.text[:8000]}],
+        ) as stream:
+            async for text in stream.text_stream:           # ch.21 async iteration (ch.17)
+                yield f"data: {json.dumps({'delta': text})}\n\n"
+        yield "data: [DONE]\n\n"
+    return StreamingResponse(event_source(), media_type="text/event-stream")
+
+@app.get("/healthz")
+async def healthz() -> dict:                                # liveness (ch.30) — cheap, no deps
+    return {"status": "ok", "model": settings.model_id}
+
+@app.get("/metrics")
+async def metrics() -> Response:                            # Prometheus scrape (ch.30)
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+```
+
+**Senior developer.** The `Depends` chain reads top-down exactly like a Spring filter chain into controller into service: auth
+first, then DI of the service. But there is no container scanning classpaths; `get_service` is a
+plain function returning a plain object you assembled yourself. The wiring is visible, which is the
+Python preference for explicit over implicit.
+
+---
+
+## In practice
+
+**Lifespan and the composition root.** Build expensive, shared dependencies once at startup, not
+per-request. The `lifespan` context manager is FastAPI's `@PostConstruct` plus `@PreDestroy`.
+
+```python
+from contextlib import asynccontextmanager
+from anthropic import AsyncAnthropic
+from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    client = AsyncAnthropic()                    # one client, connection-pooled, shared
+    app.state.service = ExtractionService(
+        extractor=LLMExtractor(client, settings),
+        retriever=load_retriever(settings),       # embeddings loaded once
+        repo=LineItemRepository(make_session_factory(settings.database_url)),
+        settings=settings,
+    )
+    yield                                         # ── app serves requests here ──
+    await client.close()
+
+app = FastAPI(lifespan=lifespan)
+FastAPIInstrumentor.instrument_app(app)          # OTel auto-spans every request (ch.30)
+```
+
+**Docker.** A slim, non-root image; uvicorn with multiple workers behind the loop.
+
+```dockerfile
+FROM python:3.12-slim
+WORKDIR /app
+RUN pip install --no-cache-dir uv
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev
+COPY . .
+RUN useradd -m app && chown -R app /app
+USER app
+EXPOSE 8000
+CMD ["uv", "run", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "4"]
+```
+
+**On the kube-vLLM substrate.** `extractor-svc` is a stateless Deployment. Point embeddings (and any
+self-hosted extraction model) at the vLLM service from the companion **[kube-vLLM](../kube-vllm-home/)**
+livret over its OpenAI-compatible endpoint, and front external Claude calls through the gateway from
+**[LLM Architecture Patterns](../llm-architecture-patterns-home/)**. `/healthz` is the liveness and readiness
+probe, `/metrics` is scraped by Prometheus, and HPA scales on RPS or latency. The service is the
+application layer; those two livrets are the substrate and the architecture it runs on.
+
+---
+
+## Tiered notes
+
+**Senior developer.** The `from __future__ import annotations` and Pydantic combination means your type hints
+are simultaneously the IDE contract, the OpenAPI schema, and the runtime validator, three jobs that one
+Java codebase splits across DTOs, Swagger annotations, and Bean Validation. Lean into it: model the
+domain once in Pydantic and let FastAPI derive the rest. Keep the LLM call pure, taking an input chunk and
+context and returning a list of records, so it is easy to unit-test with a stubbed client.
+
+**Operations and platform.** Track `llm_calls_total{outcome}` and `llm_call_seconds` as SLIs (from
+the decorator), along with the schema-validation failure rate. A rising validation-failure rate is an early
+warning of model drift or an upstream input change before it shows up as bad data. Set per-request
+LLM timeouts well below your ingress timeout so a slow model fails cleanly inside the request rather
+than hanging the connection. Run uvicorn workers at roughly the number of CPU cores; the async loop handles concurrency
+within a worker, while workers handle parallelism across cores (ch.19, where the GIL is why you need both).
+
+**Architecture.** The architecture's load-bearing decision is that the LLM is a bounded, validated core,
+not the spine. Retrieval, validation, persistence, and observability are deterministic; only
+`extract_one` is non-deterministic, and it is wrapped in a timeout, a retry, and two validation layers.
+If your design has the model deciding control flow or writing straight to the domain, you have inverted
+it. Version the extraction schema like an API contract (ch.14), because it is a contract between the model,
+your code, and the domain; when it drifts, both the prompt and every downstream consumer break.
+
+**Applied to ML and LLM systems.** The whole service rests on one stance: the LLM is an unreliable,
+non-deterministic, costly dependency, so wrap it like one. The reliability spine is a single
