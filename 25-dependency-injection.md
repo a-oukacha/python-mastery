@@ -308,3 +308,81 @@ def test_summarize_is_deterministic():
 
 ## Senior reflexes
 
+- When a handler needs something, do not construct it. Add a parameter
+  `x: Annotated[T, Depends(...)]`. Constructing a client or session inside a handler indicates that you
+  skipped DI.
+- For an expensive or stateful dependency, make it a singleton with `@lru_cache` on the provider or by
+  building it in `lifespan`. The default per-request behavior is fine for cheap, stateless dependencies
+  only.
+- For a resource that must be cleaned up, use a `yield` dependency with `finally` (ch.18). For
+  sessions, file handles, spans, and locks, set up before `yield` and tear down after.
+- For a cross-cutting gate such as authentication or a rate limit that injects no value, put it in
+  `dependencies=[Depends(...)]` on the route, router, or app. It runs for effect and the result is
+  discarded.
+- When a test needs a fake, reach for `app.dependency_overrides` rather than monkeypatching.
+- When the same value is needed in a handler and a sub-dependency, `Depends` it in both, because
+  caching deduplicates the call.
+
+---
+
+## Anti-patterns and gotchas
+
+- **Expecting a singleton by default.** `Depends(SomeClient)` builds a new instance per request. Coming
+  from Spring you will assume one shared bean and instead leak connections. To fix it, apply
+  `@lru_cache` to the provider or build it in `lifespan`.
+- **Returning instead of yielding a resource.** `def get_session(): return SessionLocal()` has no
+  teardown, so the session never closes and the pool drains. To fix it, `yield` it inside `try/finally`.
+- **Constructing dependencies inside the handler.** `db = SessionLocal()` in the body bypasses DI: no
+  caching, no teardown, and, worst of all, no way to override it in tests. To fix it, inject it.
+- **Calling `Settings()` at import time everywhere.** This re-reads the environment and `.env` on each
+  call and cannot be overridden per test. To fix it, use a `get_settings()` provider behind
+  `@lru_cache`, injected as a dependency.
+- **Reaching for a DI container reflexively.** You do not need `dependency-injector` for a FastAPI
+  service, because `Depends` and `lifespan` cover request and app scope. Add a container only when
+  non-FastAPI code must share the graph.
+- **Fat handlers.** Putting LLM or database orchestration in the path function couples HTTP to logic
+  and resists unit testing. To fix it, use a thin handler that delegates to a service and a repository.
+- **Forgetting that `dependency_overrides` is a plain dict.** Overrides set in one test leak into the
+  next. To fix it, call `app.dependency_overrides.clear()` in teardown, or use a fixture that restores
+  it.
+
+---
+
+## Practice
+
+1. **Wire the inference service.** Build the `/chat` route above end to end: `get_settings`
+   (pydantic-settings with `@lru_cache`), a `yield`-based `get_session`, a `PromptRepository` depending
+   on the session, a singleton `get_llm_client`, and a `current_user` auth dependency. Verify with a
+   print in each `finally` that teardown runs after the response, and that `get_settings` runs once per
+   request even though three dependencies ask for it.
+
+2. **Swap real for fake in tests.** Write a `pytest` test for `/chat` that overrides `get_llm_client`
+   with a stub returning a canned completion and `get_session` with an in-memory SQLite session, using
+   `app.dependency_overrides`. Confirm the real vLLM client and real database are never touched, then
+   call `app.dependency_overrides.clear()` in teardown. Contrast in a comment with what the Spring
+   equivalent, `@MockBean` plus a test profile, would require (ch.30).
+
+   ```python
+   from fastapi.testclient import TestClient
+   def fake_llm():  # matches get_llm_client's signature/return type
+       class Stub:  # duck-typed; a Protocol (ch.14) would make this checked
+           def complete(self, msgs): return "canned"
+       return Stub()
+
+   def test_chat_overrides():
+       app.dependency_overrides[get_llm_client] = fake_llm
+       app.dependency_overrides[get_session] = lambda: iter([FakeSession()])
+       try:
+           r = TestClient(app).post("/chat/", json={"text": "hi"},
+                                    headers={"authorization": "Bearer t"})
+           assert r.json()["text"] == "canned"
+       finally:
+           app.dependency_overrides.clear()
+   ```
+
+3. **Define the repository seam as a Protocol.** Refactor `PromptRepository` behind a `Protocol`
+   (ch.14: `class Repo(Protocol): def save(...) -> None: ...`) and provide two implementations, one
+   Postgres-backed and one in-memory. Inject the chosen one through a provider, and prove that mypy
+   rejects an implementation that drops a method. This is type-checked DI without a container.
+
+Next: [26. Data Access: SQL and NoSQL](26-data-access.md)
