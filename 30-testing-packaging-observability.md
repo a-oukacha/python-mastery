@@ -343,3 +343,89 @@ test without the model at all.
 
 **Applied to ML and LLM systems.** LLM output is non-deterministic, so never write `assert resp == "exact text"`.
 Test the contract, not the prose. In unit tests, mock the model to return a fixed reply and
+assert that your code parses and validates it into the right shape (the Pydantic schema is the contract).
+Push real-output quality offline: run LLM-as-judge or snapshot evals in a nightly job, never in the unit
+loop. Treat tokens, cost, and latency as first-class signals: an OpenTelemetry counter for token usage
+turns spend into a dashboard line rather than a month-end surprise.
+
+```python
+import pytest
+from pydantic import BaseModel
+from opentelemetry import metrics
+
+class Sentiment(BaseModel):                 # the contract: shape, not wording
+    label: str
+    score: float
+
+TOKENS = metrics.get_meter(__name__).create_counter("llm.tokens.used")  # golden signal: cost
+
+def analyze(text: str, llm) -> Sentiment:
+    raw = llm.complete(text)                # raw.content is JSON; raw.usage has the token count
+    TOKENS.add(raw.usage, {"op": "analyze"})
+    return Sentiment.model_validate_json(raw.content)   # parse → validate, raises if malformed
+
+def test_analyze_returns_valid_schema(monkeypatch):
+    fake = type("R", (), {"content": '{"label":"positive","score":0.9}', "usage": 42})()
+    out = analyze("I love this", llm=type("LLM", (), {"complete": lambda self, t: fake})())
+    assert isinstance(out, Sentiment) and 0.0 <= out.score <= 1.0   # contract, not exact text
+```
+
+---
+
+## Senior reflexes
+
+- When a mock is not taking effect, check the patch target. You are almost certainly patching the
+  definition site, not the use site. Print the object's `__module__` to confirm where it lives.
+- Reach for `dependency_overrides` the moment a FastAPI test would otherwise hit a real model,
+  database, or network. Mocking the client class directly is a smell.
+- A flaky async test usually means missing loop config (`asyncio_mode = "auto"` or `@pytest.mark.asyncio`), or a
+  session-scoped loop shared across tests that mutate state.
+- For a slow suite, promote expensive fixtures (containers, model loads) to `session` scope, and gate
+  real-dependency tests behind `@pytest.mark.integration` so the fast unit loop stays fast.
+- For a new service, before writing logic, add `/health`, `/ready`, and `init_telemetry()`. Wiring
+  observability in later always costs more than the ten lines up front.
+
+---
+
+## Anti-patterns and gotchas
+
+- Forgetting `dependency_overrides.clear()`. Overrides are global on the app, so one test's fake
+  leaks into the next and you get order-dependent pass/fail results. Always clear in fixture teardown.
+- Patching the import source rather than the use site. After `from .llm import client`, patching
+  `myservice.llm.client` leaves the real `client` reference in the handler module untouched. Patch
+  `myservice.handlers.client`.
+- Using `TestClient` inside an `async def` test. It runs its own loop and deadlocks or errors. Use
+  httpx `AsyncClient` for async tests; `TestClient` is for sync ones.
+- A mutable fixture shared at module or session scope. A `dict` or list returned from a broad-scope
+  fixture is shared; one test mutates it and the next sees the change. Use `function` scope for
+  anything mutable, or return a fresh copy.
+- A `/health` route that only returns 200. A liveness probe that never checks anything will keep a
+  broken pod in rotation. Liveness can be shallow, but make `/ready` verify dependencies.
+- Baking secrets or dev deps into the image. `uv sync` without `--no-dev`, or `ENV` secrets,
+  bloat the image and leak credentials into layer history. Follow 12-factor and take config from the environment.
+- Exporting OpenTelemetry straight to a vendor SDK. This couples your app to one backend. Export OTLP to a
+  collector and re-route there.
+
+---
+
+## Practice
+
+1. **Mock seam and parametrize.** Take the `/classify` service above. Write a `FakeLLM` that returns a
+   label keyed by input, override `get_llm`, and parametrize five cases (including an empty string
+   marked `xfail`). Add a test asserting the fake's `classify` was awaited exactly once using
+   `unittest.mock.AsyncMock`. Verify `dependency_overrides` is cleared between tests by adding a
+   second test that expects the *real* dep and confirming it isn't polluted.
+
+2. **Async integration and coverage gate.** Convert the suite to use httpx `AsyncClient` over
+   `ASGITransport`, run under `asyncio_mode = "auto"`, and add `--cov=myservice
+   --cov-fail-under=90`. Find the uncovered branch (hint: the error path when the model raises) and
+   write the test that closes it, including a `pytest.raises`/503 assertion on `/ready` when
+   `llm.ping()` fails.
+
+3. **Containerize and instrument.** Write the multi-stage Dockerfile, build the image, and confirm it
+   runs as non-root on port 8000 with gunicorn + uvicorn workers. Add `init_telemetry()`, a manual
+   span with a `label` attribute, a request counter and latency histogram, and `/health` + `/ready`.
+   Point the OTLP exporter at a local collector (or `ConsoleSpanExporter` for the exercise) and
+   verify one trace per request carries your domain attribute.
+
+Next: [31. Python for ML/NLP](31-ml-nlp.md)
