@@ -134,3 +134,71 @@ tools. In Maven that means `<dependencies>`, `<build><plugins>`, plus `checkstyl
 uv lock        # resolve the full transitive graph → uv.lock (exact, cross-platform, hashed)
 uv sync        # make .venv EXACTLY match uv.lock (installs/removes as needed)
 uv sync --frozen   # CI: fail if lockfile is stale instead of re-resolving — reproducible builds
+uv tree            # mvn dependency:tree
+```
+
+`uv.lock` is your committed source of truth. It behaves like a fully-pinned BOM that also records
+hashes and resolves for every platform, so a Linux CI runner and a macOS laptop install byte-identical
+trees. `pyproject.toml` states intent ("fastapi>=0.115"); `uv.lock` states the fact ("fastapi==0.115.6
+plus these 41 transitive packages, with sha256 hashes"). Commit both. Never hand-edit `uv.lock`; it is
+generated, just as you would never hand-edit a resolved Gradle lockfile.
+
+### Lint, format, type-check, and test via `uv run`
+
+```bash
+uv run ruff check            # lint (like Checkstyle + SpotBugs)
+uv run ruff check --fix      # auto-fix the safe ones
+uv run ruff format           # format (like google-java-format; replaces Black)
+uv run mypy src              # static type gate (your "javac", but opt-in)
+uv run pytest                # tests (ch. 30)
+```
+
+`uv run` executes the command inside the project env without an explicit `source
+.venv/bin/activate`; it is `mvn exec` for arbitrary tools. The same four lines are your CI pipeline.
+
+### The pip, poetry, and uv landscape (so you can read older repos)
+
+| Tool | What it is | When you'll meet it |
+|---|---|---|
+| `pip` + `venv` | stdlib baseline: install plus isolate, manually | the lowest-level option; every tutorial; no lockfile |
+| `pip-tools` | adds `requirements.txt` locking on top of pip | older repos that wanted reproducibility |
+| `poetry` | first all-in-one (manifest, lock, venv), pre-2024 standard | many existing projects; slower; its own lock format |
+| `uv` | Rust, all-in-one, 10–100× faster, standards-first | the 2026 default; start here |
+
+You will still recognize `requirements.txt` and `poetry.lock` in existing code. Read them, but for new
+work use `uv`; it does the jobs of pip, pip-tools, pyenv, and poetry in one binary and uses the
+standardized `pyproject.toml` rather than a bespoke format.
+
+## In practice
+
+Consider scaffolding a FastAPI microservice from scratch using the src-layout. This is the skeleton
+every new service in the book starts from.
+
+```bash
+uv init --package payments-svc      # --package gives you a src/ importable package, not a flat script
+cd payments-svc
+uv add "fastapi>=0.115" "uvicorn[standard]>=0.34" "pydantic>=2.9" "httpx>=0.27"
+uv add --dev pytest pytest-asyncio mypy ruff
+```
+
+The resulting src-layout is the direct analogue of `src/main/java` plus `src/test/java`:
+
+```
+payments-svc/
+├── pyproject.toml          # pom.xml + checkstyle.xml + .editorconfig, combined
+├── uv.lock                 # the fully-pinned BOM (commit it)
+├── .python-version         # pins interpreter for this dir (3.12) — like jenv
+├── .venv/                  # the per-project "classpath" (gitignored, re-derivable)
+├── src/
+│   └── payments_svc/       # the SHIPPED package (importable name, underscores)
+│       ├── __init__.py
+│       ├── main.py         # FastAPI app entrypoint
+│       ├── api/routes.py
+│       └── domain/models.py
+└── tests/
+    └── test_health.py
+```
+
+```python
+# src/payments_svc/main.py
+from fastapi import FastAPI
