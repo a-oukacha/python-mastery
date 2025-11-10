@@ -275,3 +275,72 @@ curl -X POST localhost:8000/extract \
 
 **Operations and platform.** Uvicorn is the ASGI server, the async analogue of Tomcat. In development, use `uvicorn main:app --reload`. In production, run Uvicorn workers under Gunicorn or `uvicorn --workers N` for multi-process scaling: one event loop per worker, so workers provide the CPU parallelism that a single loop cannot (the GIL story, ch19). Put it behind a real proxy, and drain gracefully via the shutdown half of `lifespan`. `/health` should be cheap and should not touch the model.
 
+**Architecture.** FastAPI collapses the DTO, validator, and OpenAPI-schema triad into one source of truth, which is its central architectural bet. The risk mirrors the benefit: because the Pydantic model is the public API contract, a small model edit is a breaking API change. Treat request and response models like published interfaces. Version them, keep `…In` and `…Out` distinct, and never reuse a persistence or ORM model as a wire model, which leaks fields and couples the schema to storage. The async-native interface (ASGI) is also what makes streaming responses and websockets first-class, which is relevant when the gateway grows a streaming-chat endpoint.
+
+**Applied to ML and LLM systems.** An LLM chat endpoint should rarely wait for the full completion and then return it, because a multi-second blank screen harms the user experience. Stream instead: return a `StreamingResponse` with `media_type="text/event-stream"` (SSE) wrapping an async generator that yields each token the moment the model emits it. FastAPI keeps the connection open and flushes each chunk, so the user watches text appear live. This is the same await-on-the-loop discipline as ch21, now on the response side.
+
+```python
+import asyncio
+from collections.abc import AsyncIterator
+from fastapi import FastAPI
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+
+app = FastAPI()
+
+
+class ChatRequest(BaseModel):
+    prompt: str
+
+
+async def model_tokens(prompt: str) -> AsyncIterator[str]:
+    # stand-in for an async LLM client (e.g. `async for tok in client.stream(...)`)
+    for tok in f"Echoing: {prompt}".split():
+        await asyncio.sleep(0.05)          # the model "thinking" between tokens
+        yield tok + " "
+
+
+async def token_stream(prompt: str) -> AsyncIterator[str]:
+    async for tok in model_tokens(prompt):
+        yield f"data: {tok}\n\n"           # one SSE event per token
+    yield "data: [DONE]\n\n"               # sentinel the client watches for
+
+
+@app.post("/chat")
+async def chat(req: ChatRequest) -> StreamingResponse:
+    return StreamingResponse(token_stream(req.prompt), media_type="text/event-stream")
+```
+
+---
+
+## Senior reflexes
+
+- When building an endpoint, use a decorator with typed parameters, a Pydantic body, and `response_model`. If you are manually reading `request.json()` and validating by hand, you have skipped the point of the framework.
+- When choosing `async def` versus `def`, ask whether the body awaits anything or blocks. If it awaits, use `async def`; if it blocks, use `def` and let FastAPI threadpool it. Never use `async def` around a blocking call.
+- To hide a field from the response, use `response_model`, not a manual dict pick.
+- To validate model output before it enters your domain, call `Model.model_validate(raw)` in the handler. The anti-corruption layer is a Pydantic call, not a series of `if` checks.
+- For startup work (opening a client or pool, warming a cache), use `lifespan` once, not module-level globals and not per-request lazy initialization.
+
+---
+
+## Anti-patterns and gotchas
+
+- Blocking in an `async def` route. A sync DB driver, `time.sleep()`, or a blocking SDK call inside `async def` stalls the entire event loop, and every concurrent request hangs. Tomcat tolerates this; ASGI does not. The fix is to make it `def` (threadpooled) or `await anyio.to_thread.run_sync(...)`.
+- Treating type hints as cosmetic. Writing `price: str` to be safe makes the endpoint accept and emit strings. The hint is the parser. Annotate the type you actually mean.
+- Reusing the ORM or persistence model as the wire model. This leaks internal fields, couples your API to your storage schema, and breaks clients when you migrate the database. Keep separate Pydantic request and response models.
+- Returning secrets because there is no `response_model`. Without it, FastAPI serializes whatever you return, including passwords, internal IDs, and hashes. Always declare the output schema.
+- `@app.on_event("startup")`. Deprecated. Use `lifespan`. Old tutorials are full of it.
+- Opening a model or DB client per request. This causes connection storms and latency. Open once in `lifespan` and share via app state or DI (ch25).
+- Catching Pydantic's 422 and "fixing" the input. The 422 is the contract telling the caller they are wrong. Do not paper over it; surface it.
+
+---
+
+## Practice
+
+1. Gateway with output filtering. Build a `POST /classify` endpoint for an LLM-backed text classifier: a `ClassifyRequest` (`text`, an optional `labels: list[str]`) and a `response_model` `ClassifyResponse` (`label`, `confidence: float` with `Field(ge=0, le=1)`). Add an internal `raw_logits` field to the model's output object and confirm that `response_model` keeps it out of the wire response. Verify the 422 by posting empty `text`.
+
+2. Async versus threadpool, measured. Write two endpoints: one `async def` that runs `await asyncio.sleep(1)`, and one `def` that runs `time.sleep(1)`. Then write a third, an `async def` with a `time.sleep(1)` inside (the bug). Fire 10 concurrent requests at each with `httpx.AsyncClient` and compare total wall-clock time. Explain the results in terms of ch21's event loop.
+
+3. Modular gateway with lifespan. Split the extraction gateway into an `APIRouter` per schema family (`extraction`, `summarization`), mount both under `app.include_router`, and open a shared async model client in `lifespan`. Confirm that `/docs` groups endpoints by `tags` and that shutdown closes the client. Defer the wiring of that client into handlers to dependency injection in the next chapter.
+
+Next: [25. Dependency Injection and App Structure](25-dependency-injection.md)
