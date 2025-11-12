@@ -202,3 +202,71 @@ payments-svc/
 ```python
 # src/payments_svc/main.py
 from fastapi import FastAPI
+from pydantic import BaseModel
+
+app = FastAPI(title="payments-svc")
+
+
+class Health(BaseModel):
+    status: str
+    version: str
+
+
+@app.get("/health")
+def health() -> Health:
+    return Health(status="ok", version="0.1.0")
+```
+
+```bash
+uv run uvicorn payments_svc.main:app --reload   # imports the INSTALLED package, not ./src
+uv run ruff check && uv run mypy src && uv run pytest   # the full local gate
+```
+
+The src-layout matters for the same reason it does in Java. With a flat layout, `import payments_svc`
+can accidentally resolve to your working directory instead of the installed package, so your tests
+pass against code that was never actually packaged and break in production. The `src/` layout makes
+that impossible: the only way to import `payments_svc` is via the editable install that `uv sync`
+performed, so you test exactly what you ship. This is the same reason Java separates `src/main/java`
+from the built artifact on the classpath, so that you never run against loose source files.
+
+## Tiered notes
+
+**Senior developer.** The package name (`payments_svc`, with underscores, a valid Python identifier)
+and the project or distribution name (`payments-svc`, with hyphens, the PyPI name) differ on purpose,
+like Maven `artifactId` versus the top-level Java package. `uv init --package` wires them correctly;
+do not fight it.
+
+**Operations and platform.** In Docker, copy `pyproject.toml` and `uv.lock` first and run `uv sync
+--frozen --no-dev` as a separate layer before copying source. This is the same layer-caching technique
+as copying `pom.xml` and running `mvn dependency:go-offline` before the code. `--frozen` makes the
+build fail on a stale lock, which preserves reproducibility, and `--no-dev` excludes the dev group
+from the runtime image, which yields a smaller image with fewer CVEs. Pin the interpreter via
+`.python-version`; uv will fetch it.
+
+**Architecture.** Standardize the four gates (`ruff check`, `ruff format --check`, `mypy`, `pytest`)
+across every service and run the identical commands locally and in CI, one `uv run` invocation each,
+with no per-project drift. This is your organization's equivalent of a Spring Boot parent POM: the
+tooling contract that makes 40 microservices feel like one codebase. Mandate `uv.lock` in review and
+`uv sync --frozen` in CI so that "works on my machine" is no longer a defensible statement.
+
+**Applied to ML and LLM systems.** ML dependencies are heavy and platform-specific. A CUDA-built
+`torch` wheel is multiple GB and version-locked against `transformers`, while your inference API needs
+none of it. Do not put them in `dependencies`; split them into optional extras (PEP 621) so one repo
+yields a slim serving env and a fat GPU or training env from the same locked manifest. Point uv at
+NVIDIA's PyPI index for CUDA wheels, then materialize whichever env you need: `uv sync` (slim, for the
+API pod) versus `uv sync --extra gpu` (fat, for the training or GPU box). The same lockfile produces
+byte-identical, reproducible builds in both, which is the reproducibility you should require before
+shipping a model.
+
+```toml
+[project]
+name = "rerank-svc"
+requires-python = ">=3.12"
+dependencies = ["fastapi>=0.115", "httpx>=0.27"]   # slim serving env — no torch
+
+[project.optional-dependencies]
+gpu = [
+    "torch>=2.5",                 # CUDA wheel, pulled from the index below
+    "transformers>=4.46",         # version-locked against torch
+    "accelerate>=1.1",
+]
