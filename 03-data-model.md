@@ -300,3 +300,79 @@ class TokenizedDoc:
             return TokenizedDoc(self._tokens[key], model=self.model)
         return self._tokens[key]       # doc[i] -> a single token id
 
+    def __repr__(self) -> str:
+        return f"TokenizedDoc(tokens={len(self)}, model={self.model!r})"
+
+MAX = 8_000
+doc = TokenizedDoc(list(range(12_000)))   # pretend these are real token ids
+if len(doc) > MAX:                        # 12_000 > 8_000
+    doc = doc[:MAX]                        # context-window trim is just a slice
+print(len(doc), doc[-1])                  # 8000 7999  -> tokens, not bytes
+```
+
+---
+
+## Senior reflexes
+
+- For a new collection-like class, the first move is to implement `__len__` and `__getitem__`, then
+  check what you get for free before writing anything else. Usually you can delete half your planned
+  methods.
+- Reach for `len(x)`, never `x.size()` or `x.__len__()`. The built-in is the idiom; it is faster for C
+  types and it is what every reader expects.
+- Implement `__repr__` before you ship the class; it is the first thing you will want when it breaks.
+  If you write only one of `__repr__` and `__str__`, write `__repr__`.
+- To make `for` work, define `__iter__` (or `__getitem__`). For fast membership, add `__contains__`.
+  For equality by value, define `__eq__` and return `NotImplemented` for foreign types.
+- A quick test: a method named `get`, `size`, `length`, `contains`, `to_string`, `equals`, or
+  `is_empty` on a Python class is a Java reflex showing through. There is a dunder for each.
+
+---
+
+## Anti-patterns and gotchas
+
+- **Calling dunders directly,** such as `obj.__len__()`, `a.__eq__(b)`, or `x.__str__()`. Write
+  `len(obj)`, `a == b`, and `str(x)`. The built-ins do extra work and dispatch correctly; calling the
+  dunder bypasses that (and reads as beginner code). The one legitimate direct call is
+  `super().__init__(...)`.
+- **Porting `toString()` into `__str__` only.** You lose the debugger, REPL, and log representation,
+  all of which use `__repr__`. The result is an unhelpful `<obj at 0x...>` exactly where it matters
+  most. Implement `__repr__`.
+- **`__eq__` without `__hash__`.** Defining `__eq__` sets `__hash__` to `None`, making instances
+  unhashable, so they silently stop working as dict keys or set members. If equality is by value and
+  the object is immutable, define `__hash__` too (ch. 12). This is a frequent and confusing
+  Java-developer trap.
+- **`__eq__` returning `False` for unknown types.** Return `NotImplemented` so Python can try the
+  other operand's reflected `__eq__`. Returning `False` breaks symmetric comparison with cooperating
+  types.
+- **Heavy or stateful `__repr__`.** It runs in logging and the debugger constantly. No database calls,
+  no network, no mutation, and no dumping megabytes of message content. Keep it a one-line summary.
+- **Forgetting the fallback chains.** `in` works without `__contains__` (it iterates), and `bool()`
+  works without `__bool__` (it uses `__len__`). Do not add redundant dunders that re-implement the
+  default; an empty-aware `__len__` already gives you correct truthiness.
+
+---
+
+## Practice
+
+1. **Token-budgeted window.** Extend `Conversation` with `__getitem__` that already supports slicing,
+   then add a method `tail(max_tokens: int)` that returns the most recent messages fitting a token
+   budget (approximate tokens as `len(content) // 4`). Use slicing and iteration only, with no manual
+   index bookkeeping. Add `__repr__` showing `turns` and estimated total tokens.
+
+2. **Make it a real sequence.** Add `__iter__` (yielding messages) and `__eq__` (by-value, returning
+   `NotImplemented` for non-`Conversation`s) to the LLM-gateway type, plus a correct `__hash__` *or*
+   a comment explaining why the type is deliberately unhashable (mutable). Then verify
+   `sorted(convos, key=len)`, `convo_a == convo_b`, and `"system" in convo` all behave, and write a
+   one-paragraph note on what each dunder unlocked.
+
+3. **Audit a Java port.** Take a class a teammate wrote with `.size()`, `.getMessage(i)`,
+   `.isEmpty()`, `.equals()`, and `.toString()`. Rewrite it to the data model (`__len__`,
+   `__getitem__`, `__bool__`, `__eq__`, `__repr__`/`__str__`), delete every method the protocol makes
+   redundant, and list which language features (`len`, `[]`, `for`, `in`, `if x:`, `==`,
+   `random.choice`, `sorted`) now work that did not before.
+
+See also: ch. 12 (the Pythonic object, with full `__hash__`, `__format__`, and `classmethod`
+treatment), ch. 14 (protocols and `typing.Protocol`, duck typing made explicit), ch. 16 (the sequence
+protocol and slice-aware `__getitem__`), and ch. 17 (`__iter__`, generators, and `iter()`).
+
+Next: [04. Sequences](04-sequences.md)
