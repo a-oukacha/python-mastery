@@ -143,3 +143,75 @@ executes Python bytecode at a time. It exists because reference counting is not 
 it, and it makes single-threaded code fast and C-extension integration simple. The cost is that
 CPU-bound multithreading does not use multiple cores: two threads crunching numbers run concurrently
 but not in parallel. I/O-bound threads are fine, because the GIL is released during blocking I/O, and
+for CPU parallelism you reach for `multiprocessing` or C extensions, with `asyncio` for I/O
+concurrency. Python 3.13 ships an experimental free-threaded (no-GIL) build; treat it as not yet the
+default in 2026. The full treatment, including 3.13t and `nogil`, is in ch. 19.
+
+**7. The REPL.** There is no edit/compile/run cycle. Python ships a live interpreter. Paste an
+expression and get its value. This is the tightest feedback loop available, and nothing in Java
+matches it out of the box.
+
+```text
+$ python3
+>>> from datetime import datetime
+>>> datetime.now().isoformat()
+'2026-06-14T10:31:02.184'
+>>> [n*n for n in range(5)]
+[0, 1, 4, 9, 16]
+```
+
+## In practice
+
+Consider a microservice entry point, which is where the runtime model is most visible, because there
+is no `main` method and imports run code. The following is a minimal FastAPI service, contrasted with
+the Spring Boot main class a Java engineer would reach for reflexively.
+
+**The Java reflex (Spring Boot):**
+
+```java
+@SpringBootApplication
+public class OrderServiceApplication {
+    public static void main(String[] args) {
+        SpringApplication.run(OrderServiceApplication.class, args);
+    }
+}
+```
+
+The JVM finds `main`, the framework scans the classpath, wires beans, and starts an embedded server.
+The entry point is a method the runtime is told to call.
+
+**The Python model (`app/main.py`):**
+
+```python
+"""Order service entry point. The module body IS the program — it runs top-to-bottom."""
+import logging
+import os
+
+from fastapi import FastAPI
+
+from app.routers import orders          # importing this RUNS app/routers/orders.py, fully
+from app.db import engine, init_models  # importing this RUNS app/db.py, fully
+
+logger = logging.getLogger("order-service")
+
+# --- module-level code: executes once, at import time, in order ---
+app = FastAPI(title="Order Service")
+app.include_router(orders.router, prefix="/orders")
+
+
+@app.on_event("startup")
+def _startup() -> None:
+    init_models(engine)
+    logger.info("order-service ready (pid=%s)", os.getpid())
+
+
+def main() -> None:
+    """Programmatic launcher — handy for `python -m app.main`."""
+    import uvicorn
+    uvicorn.run("app.main:app", host="0.0.0.0", port=8080, reload=False)
+
+
+# The guard: this block runs ONLY when the file is executed directly,
+# NOT when another module imports it.
+if __name__ == "__main__":
+    main()
