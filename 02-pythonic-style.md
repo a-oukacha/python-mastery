@@ -222,3 +222,77 @@ def clean_tokens_javaish(text):
     return result
 ```
 
+```python
+# ✅ Pythonic: truthiness, 'in', direct iteration, dict.fromkeys for order-preserving dedupe
+import re
+
+STOPWORDS = frozenset({"the", "a", "an", "of", "to", "is"})
+_NON_ALNUM = re.compile(r"[^a-z0-9]")
+
+def clean_tokens(text: str | None) -> list[str]:
+    if not text:                                  # None OR "" — one falsy check
+        return []
+    cleaned = (
+        _NON_ALNUM.sub("", tok.lower())           # normalize each token
+        for tok in text.split()                   # split() with no args splits on any whitespace
+    )
+    kept = (tok for tok in cleaned if tok and tok not in STOPWORDS)  # drop empties + stopwords, lazily
+    return list(dict.fromkeys(kept))              # dedupe, insertion-order preserved (3.7+)
+
+>>> clean_tokens("The the QUICK brown!! fox, the FOX of speed")
+['quick', 'brown', 'fox', 'speed']
+>>> clean_tokens(None), clean_tokens("")
+([], [])
+```
+
+The Pythonic version is shorter, reads as a pipeline (normalize, filter, dedupe), and keeps the two
+generator stages lazy until `list()` forces them, so on a streamed corpus you could yield straight to
+the next stage (ch17) without ever building the intermediate lists. `dict.fromkeys` is the canonical
+order-preserving dedupe idiom. A Java developer reaches for `LinkedHashSet`; in Python the dict is
+itself an insertion-ordered set of keys.
+
+**Senior developer.** Compile regexes once at module load (`re.compile`), not inside the function. The
+`re` module caches internally, but an explicit module-level pattern documents intent and avoids the
+cache lookup on every call, which matters on a per-token hot loop.
+
+---
+
+## Tiered notes
+
+**Senior developer.** The comprehension is the highest-leverage idiom to internalize, but it has a
+ceiling. A comprehension should fit on one or two lines and read as one thought. The moment you want a
+nested `for` plus a condition plus a non-trivial transform, or you reach for a walrus `:=` to avoid
+recomputation, write the explicit loop. Readability counts more than fitting the logic on one line.
+See [ch04](04-sequences.md) for comprehensions over real sequences.
+
+**Operations and platform.** Make style mechanical rather than a review argument. Ruff (Rust-based,
+the 2026 standard) replaces flake8, isort, and most of pylint and runs in milliseconds: `ruff check`
+and `ruff format` in pre-commit and in CI. It enforces PEP 8 and flags bare `except:`, `== None`,
+`len(x) == 0`, and unused imports automatically. This is your `checkstyle` plus `spotless`, but fast
+enough that nobody disables it. Pin the version so CI and laptops agree.
+
+**Architecture.** Python's privacy is a convention, not a compiler guarantee; `_internal` and
+`__mangled` signal intent but do not enforce it. This shifts API-boundary discipline from the language
+to you: your module's public surface is the set of names without a leading underscore, documented and
+honored by social contract (and `__all__`). For shared libraries, treat that boundary as seriously as
+a Java `module-info.java`, because nothing else will. PEP 8's consistency mandate matters more in
+Python than in Java precisely because less is enforced: convention is the load-bearing structure.
+
+**Applied to ML and LLM systems.** Wiring an LLM call is where these idioms compound. A chat
+`messages` list is a comprehension over your turn history; empty turns drop out by truthiness; and the
+model's reply is the textbook EAFP case: attempt `json.loads`, catch the failure, and do not
+pre-validate the string. The Java reflex of building the list with a loop, null-checking each turn,
+and regex-sniffing the JSON before parsing reads as noise here.
+
+```python
+import json
+
+history = [("user", "Refactor this"), ("assistant", ""), ("user", "  ")]  # blanks creep in from UIs
+
+# messages list = comprehension over history; truthiness drops empty/whitespace turns
+messages = [
+    {"role": role, "content": text.strip()}
+    for role, text in history
+    if text.strip()                                   # falsy "" and "   " filtered out
+]
+
