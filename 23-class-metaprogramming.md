@@ -122,3 +122,65 @@ class Point(metaclass=SlottedMeta):
 
 The order of operations when Python executes a `class` statement is: metaclass `__prepare__`, run the class body, metaclass `__new__` and `__init__`, base `__init_subclass__`, descriptor `__set_name__`, class decorators, then bind the name. The lower the rung, the later and safer it fires.
 
+## In practice
+
+Consider a self-populating handler registry in a message-driven microservice. The service consumes a command bus or Kafka topic, each message has a `type`, and you want handlers to register themselves simply by being defined. This is the Python equivalent of Spring's `@Component` scan, with no wiring file and no central `switch`.
+
+```python
+from __future__ import annotations
+from abc import abstractmethod
+
+class HandlerRegistry:
+    """Base class: every concrete subclass auto-registers by its declared message type."""
+    registry: dict[str, type["HandlerRegistry"]] = {}
+
+    # Rung 1 does the whole job: register on subclass creation, validate at definition time.
+    def __init_subclass__(cls, /, *, message_type: str, **kwargs):
+        super().__init_subclass__(**kwargs)
+        if message_type in cls.registry:
+            raise TypeError(                                   # fail at IMPORT, not at runtime
+                f"duplicate handler for {message_type!r}: "
+                f"{cls.__name__} vs {cls.registry[message_type].__name__}"
+            )
+        cls.message_type = message_type
+        cls.registry[message_type] = cls
+
+    @abstractmethod
+    def handle(self, payload: dict) -> dict: ...
+
+    @classmethod
+    def dispatch(cls, message: dict) -> dict:
+        mtype = message["type"]
+        try:
+            handler_cls = cls.registry[mtype]
+        except KeyError:
+            raise LookupError(f"no handler registered for {mtype!r}") from None
+        return handler_cls().handle(message["payload"])
+
+
+# --- handlers/, imported anywhere; defining them is registering them -------------------
+class CreateOrder(HandlerRegistry, message_type="order.create"):
+    def handle(self, payload):
+        return {"status": "created", "id": payload["id"]}
+
+class CancelOrder(HandlerRegistry, message_type="order.cancel"):
+    def handle(self, payload):
+        return {"status": "cancelled", "id": payload["id"]}
+
+
+# --- the bus loop knows nothing about concrete handlers --------------------------------
+print(HandlerRegistry.dispatch({"type": "order.create", "payload": {"id": 42}}))
+# → {'status': 'created', 'id': 42}
+print(sorted(HandlerRegistry.registry))   # ['order.cancel', 'order.create']
+```
+
+Why `__init_subclass__` is the better choice than a metaclass here: both could populate the registry, but the hook wins on the axes that matter. It is a plain method on a plain base class that the team already understands; it stays out of the inheritance graph, so it composes with `abc.ABC`, `Generic`, Pydantic models, and anything else without the `metaclass conflict: the metaclass of a derived class must be a (non-strict) subclass of the metaclasses of all its bases` error; and the registration intent (`message_type="order.create"`) reads clearly in the `class` line, like an annotation. A metaclass would add nothing here except a harder onboarding document and a future conflict the day someone makes a handler also extend `ABC`. The hook is the least powerful tool that works, so it is the right one. (See ch13 for how Pydantic and ABC layer their own machinery.)
+
+One caveat is pure Python, with no Java analog: registration is import-driven. A handler in a module nobody imports never registers. Frameworks solve this with explicit package auto-discovery (`pkgutil.iter_modules` with `importlib.import_module`) at startup, the equivalent of telling Spring component-scan which base packages to walk.
+
+## Tiered notes
+
+**Senior developer.** Name the `__init_subclass__` first parameter `cls` and expect it to be the subclass, not the defining class; this surprises everyone once. Always call `super().__init_subclass__(**kwargs)` so you do not break cooperative hooks up the chain (ch15, MRO). Reach for descriptors (ch22) with `__set_name__` instead of a metaclass whenever you only need attributes to know their own names; that single feature retired the most common historical reason to write one. Class decorators stack and read top-down like function decorators (ch09).
+
+**Operations and platform.** Metaprogramming runs at import time, so it directly shapes cold start. A registry that imports a hundred handler modules eagerly adds that to every container's startup latency; measure it, and prefer lazy or explicit discovery for large plugin trees. Because the wiring is implicit, make it observable: log registrations, or expose `GET /handlers` listing `registry.keys()` so operators can confirm a deploy actually loaded the handler it shipped. A missing handler is a silent `import` that did not happen, not a crash.
+
