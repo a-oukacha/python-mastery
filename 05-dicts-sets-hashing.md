@@ -207,3 +207,72 @@ print("en-only terms:", en_vocab - {"the", "a"})         # stopword removal via 
 
 # 6) Counter arithmetic: drop stopwords with subtraction.
 stopwords = Counter({"the": 999, "a": 999, "le": 999, "and": 999})
+content_terms = +(corpus_tf - stopwords)      # unary + drops zero/negative tallies
+print(content_terms.most_common(3))
+```
+
+Layered configuration uses `ChainMap` for tokenizer settings, searched from inner to outer without copying:
+
+```python
+from collections import ChainMap
+
+cli_opts   = {"lowercase": True}
+file_opts  = {"lowercase": False, "min_len": 2}
+defaults   = {"lowercase": True, "min_len": 1, "strip_accents": True}
+
+settings = ChainMap(cli_opts, file_opts, defaults)   # first match wins
+settings["lowercase"]    # True  (cli_opts shadows the rest)
+settings["strip_accents"]# True  (falls through to defaults)
+# writes hit only the FIRST map: settings['lowercase'] = False mutates cli_opts only
+```
+
+`ChainMap` is how Python itself performs scope lookup (`locals`, then `globals`, then `builtins`). It is the same
+layered-precedence pattern you would build by hand in Java with a list of `Properties`.
+
+---
+
+## Tiered notes
+
+**Senior developer.** Select the right tool by intent: use `Counter` for counting, `defaultdict(list)` for grouping,
+`.get` to read with a fallback, `.setdefault` to read or insert, and `ChainMap` or `|` for layered overrides.
+`Counter` is a `dict` subclass, so all dict idioms work on it, along with `.most_common()`, `+`/`-`, and
+zero-for-missing semantics. Prefer dict and set comprehensions over a `for` loop with `put`; they are faster
+(they use specialised bytecode) and they signal intent. Use `dict.fromkeys(seq)` when you need order-preserving
+deduplication, since `set()` discards order.
+
+**Operations and platform.** Guaranteed dict ordering makes JSON serialization deterministic:
+`json.dumps(d)` is stable, diffable, and cache-friendly without `sort_keys=True`, so you can rely on it for
+config snapshots and reproducible logs. Watch memory usage: a dict carries roughly three times the overhead of a packed
+array (CPython keeps at least a third of the table empty), so million-key dicts consume significant RAM. For very large counters, use
+`sys.intern()` on repeated string keys. Expose internal mappings via `types.MappingProxyType`
+(a read-only view with zero copy) rather than returning a live dict and hoping it is not modified.
+
+**Architecture.** Because of `**kwargs`, `__dict__`, and dynamic attribute access, Python objects are open
+maps rather than sealed records. The flexibility (duck typing, easy serialization) comes at the cost of
+compile-time field guarantees, which is the trade-off that Pydantic and dataclasses exist to recover. For keys
+that cross a boundary (cache keys, dedup keys, graph node identity), make them a `frozenset`, a frozen
+dataclass, or a `tuple` so the hash contract is enforced by construction and cannot drift. A mutable key is
+a latent data-corruption incident.
+
+**Applied to ML and LLM systems.** An embedding or LLM-response cache is a dict keyed by a stable hash of the
+normalized prompt. This is among the cheapest wins for cost and latency, since a hit skips the API call
+entirely. Normalize first (strip and casefold), then `sha256` so the key is deterministic across processes
+(unlike `hash()`, which is salted per run). For RAG, deduplicate retrieved chunks with a set of content
+hashes; overlapping retrievers return the same passage, and a single `set` collapses them in O(1).
+
+```python
+import hashlib
+
+def _key(prompt: str) -> str:                       # stable, cross-process key
+    return hashlib.sha256(prompt.strip().casefold().encode()).hexdigest()
+
+embedding_cache: dict[str, list[float]] = {}
+
+def embed(prompt: str) -> list[float]:
+    k = _key(prompt)
+    if (cached := embedding_cache.get(k)) is not None:
+        return cached                               # cache hit: zero API cost
+    vec = _call_embedding_api(prompt)               # expensive; runs once per unique prompt
+    embedding_cache[k] = vec
+    return vec
+
