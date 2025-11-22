@@ -527,3 +527,109 @@ your code, and the domain; when it drifts, both the prompt and every downstream 
 
 **Applied to ML and LLM systems.** The whole service rests on one stance: the LLM is an unreliable,
 non-deterministic, costly dependency, so wrap it like one. The reliability spine is a single
+`safe_extract`: bound concurrency with a `Semaphore`, cap latency with `asyncio.timeout`, validate the
+reply with Pydantic at the boundary, count tokens for cost, and on any failure return a typed
+degraded result instead of throwing. This is graceful degradation, not a 500. The fan-out keeps producing
+partial answers while one chunk falls back.
+
+```python
+import asyncio, logging
+from anthropic import AsyncAnthropic           # claude-api skill: messages API, model claude-opus-4-8
+from contracts import LineItem, ItemList       # Pydantic boundary contract (ch.13)
+
+log = logging.getLogger("extractor")
+_sem = asyncio.Semaphore(8)                     # bounded concurrency — protect the rate limit
+
+async def safe_extract(client: AsyncAnthropic, chunk: str, *, timeout_s: float = 20.0) -> ItemList:
+    """Never raises: degrades to an empty (typed) result on timeout/refusal/validation failure."""
+    try:
+        async with _sem:                                       # cap in-flight LLM calls
+            async with asyncio.timeout(timeout_s):             # circuit-breaker's inner guard (ch.21)
+                resp = await client.messages.parse(            # structured output → strict schema
+                    model="claude-opus-4-8", max_tokens=4096,
+                    messages=[{"role": "user", "content": chunk}],
+                    output_format=ItemList,                    # Pydantic validates shape AND meaning
+                )
+        if resp.stop_reason == "refusal":                      # a refusal is permanent — don't retry
+            raise PermissionError(resp.stop_details)
+        usage = resp.usage                                     # token/cost metric for the SLI
+        log.info("extract ok", extra={"in": usage.input_tokens, "out": usage.output_tokens})
+        return resp.parsed_output                              # validated ItemList
+    except (asyncio.TimeoutError, PermissionError, ValueError) as exc:
+        log.warning("extract degraded", extra={"error": str(exc)})
+        return ItemList(items=[])                              # typed fallback — the caller keeps going
+```
+
+---
+
+## Senior reflexes
+
+- The first move on any LLM endpoint is to define the Pydantic output schema before the prompt. The
+  schema clarifies what you actually need and collapses "parse the reply" into one strict call.
+- A smell is `asyncio.gather` in a service. Reach for `TaskGroup`, because you want sibling cancellation and
+  an `ExceptionGroup`, not leaked coroutines.
+- A smell is a blocking call on the async path (`requests`, `time.sleep`, a sync DB driver). One stalls
+  the whole loop. Either `await` it, or use `run_in_executor` (ch.20).
+- When the JSON sometimes fails to parse, you are prompt-and-parsing. Move to strict
+  structured output, where parse failures are a solved problem.
+- When bad data lands despite a passing schema, your semantic validator is missing. Shape
+  passed; nothing checked meaning. Add the `field_validator` (ACL).
+- For a flaky LLM, classify the error first. Transient errors (429/529/5xx/timeout) get a retry with
+  backoff and jitter. Permanent errors (4xx/refusal) surface and are never retried.
+- For shared expensive deps, build them once in `lifespan` and inject via `Depends`, never
+  per-request.
+
+---
+
+## Anti-patterns and gotchas
+
+- Blocking the event loop. The single most common Java-to-Python production incident. A sync DB
+  driver or `requests.post` on the async path stalls every concurrent request. Use async drivers
+  everywhere on the hot path.
+- Unbounded fan-out. `TaskGroup` over 10,000 chunks with no `Semaphore` will drive your rate
+  limit and the vLLM backend into 429s. Always bound concurrency.
+- Retrying the permanent. Retrying a 400 or a refusal wastes budget and latency and never
+  succeeds. Classify before you retry.
+- Trusting shape for meaning. Accepting a strict-output object straight into the domain is unsafe. A
+  schema-valid record can be arithmetically or referentially wrong. Layer a semantic validator.
+- No ceiling on retries. Re-asking forever on validation failure spins a runaway document.
+  Bound retries, then dead-letter or surface.
+- `Depends` doing real work at import time. Heavy init in a dependency function runs per
+  request. Hoist it to `lifespan`.
+- A catch-all `except Exception` swallowing `CancelledError`. On the async path this breaks
+  `TaskGroup` cancellation and timeouts (ch.21). Let cancellation propagate.
+- Secrets in the image or logs. The JWT secret and API key come from the environment or a secrets manager, never
+  baked in; never log the token or the full prompt at INFO (ch.30).
+
+---
+
+## Practice
+
+1. **Add a circuit breaker (ch.09, ch.21).** Extend `@reliable` so that after M consecutive
+   `TransientLLMError`s it opens for a cooldown window and fast-fails with a 503 (without calling the
+   model), then half-opens to probe recovery. Expose breaker state as a metric. Compare your design to
+   Resilience4j's `CircuitBreaker`: what is the same, and what is idiomatically different in Python?
+
+2. **Make the repository idempotent (ch.26).** A retried request must not double-insert line items.
+   Add an idempotency key (for example, `document_id` plus a content hash) and an upsert (`ON CONFLICT DO NOTHING`)
+   so the same `/extract` call run twice yields one set of rows. Write an async test that fires the
+   same request concurrently with a `TaskGroup` and asserts a single insert.
+
+3. **Stream validated structured output (ch.13, ch.29).** The SSE endpoint currently streams raw
+   tokens. Build a variant that streams completed, validated `LineItem`s as they are parsed from a
+   fan-out: each `extract_one` that finishes emits its validated items as an SSE event, so the client
+   sees results progressively. Bound concurrency, handle one chunk's failure without killing the
+   stream, and end with a summary event. This is the capstone of the capstone: structured generation,
+   async fan-out, validation, and streaming, composed.
+
+---
+
+You have finished the livret. You started at [the runtime mental
+model](00-runtime-mental-model.md) and ended building a production LLM microservice that exercises the
+whole series: contracts (ch.13), DI (ch.25), async fan-out (ch.21), reliability (ch.09), the async
+data layer (ch.26), streaming (ch.29), auth (ch.28), retrieval (ch.31), and observability (ch.30), the
+Spring Boot service you knew, rebuilt the Python way. From here, the craft layer connects to its
+two companions: the architecture patterns you are implementing live in
+**[LLM Architecture Patterns](../llm-architecture-patterns-home/)**, and the serving substrate this
+service runs on lives in **[kube-vLLM](../kube-vllm-home/)**. Three livrets, one stack: the language,
+the architecture, the infrastructure. Back to the **[map](README.md)**.
