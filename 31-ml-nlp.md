@@ -205,3 +205,72 @@ a 50 to 100 times gap on the same hardware for the same answer. The vectorized f
 
 ### The NLP front of the pipeline: tokenize, embed, batch
 
+Before retrieval you turn text into vectors. Tokenization splits text into subword units (BPE; recall
+ch06, where bytes and Unicode matter and `"café"` is not 4 ASCII chars). Then you batch the chunks through
+the embedding model (recall ch17, batching for throughput) rather than embedding one at a time:
+
+```python
+def chunk_text(text: str, size: int = 200, overlap: int = 40) -> list[str]:
+    """Sliding-window chunks (token counts in real code; chars here for illustration)."""
+    step = size - overlap
+    return [text[i:i + size] for i in range(0, len(text), step)]
+
+def fake_embed(batch: list[str]) -> np.ndarray:
+    """Stand-in for a model call. Real: tokenizer + model.encode(batch)."""
+    rng = np.random.default_rng(abs(hash("".join(batch))) % (2**32))
+    return rng.random((len(batch), 768), dtype=np.float32)
+
+def embed_corpus(chunks: list[str], batch_size: int = 64) -> np.ndarray:
+    """Batch for throughput, then vstack into one (N, D) matrix — the retrieval index."""
+    mats = [fake_embed(chunks[i:i + batch_size])
+            for i in range(0, len(chunks), batch_size)]
+    return np.vstack(mats)               # one contiguous matrix, ready for cosine_vectorized
+
+chunks = chunk_text("café au lait " * 500)
+E = embed_corpus(chunks)
+print(E.shape, E.dtype)                  # (..., 768) float32
+```
+
+The loop over batches is fine, because it is small (N/64 iterations) and each iteration does heavy C work.
+The loop you must never write is the one over individual elements or rows of the array.
+
+---
+
+## Tiered notes
+
+**Senior developer.** The single most useful debugging habit is printing `arr.shape` and
+`arr.dtype` constantly. Most NumPy bugs are a shape mismatch (broadcasting did something you did not
+intend) or a dtype surprise (an `object` array, or float64 where you wanted float32). When a vectorized
+op gives the wrong answer, it is almost always the wrong `axis`. Cross-check against ch16: NumPy's
+operators are operator overloading at scale, since `a @ b` is `a.__matmul__(b)` and a vectorized `__add__`
+runs the C kernel. The ndarray is the canonical example of the vector type you saw built by hand.
+
+**Operations and platform.** dtype is a capacity-planning decision. A 1M by 768 float64 index is
+roughly 6 GB; float32 halves it to roughly 3 GB, and most embedding models are trained and served in float32 (or even
+fp16) anyway, so pick the dtype deliberately. NumPy releases the GIL during heavy C kernels, so big
+matmuls do parallelize across threads even on CPython, but only the C part; the Python loop version
+holds the GIL the whole time. Watch peak RSS, because an unintended copy (or an `object` dtype) can exceed your
+memory budget quietly. Pin `numpy` and `pandas` versions in the lockfile, since broadcasting and dtype-promotion
+rules have shifted across major versions.
+
+**Architecture.** Vectorize first, then reach for a specialized store. A NumPy matmul over a few
+hundred-thousand vectors is fast enough to serve directly, so you do not need a vector database on day one.
+The decision boundary arrives when N grows past what fits in RAM, or when you need ANN (approximate nearest
+neighbor) sub-linear search; then move to FAISS or a vector DB. Until then, the vectorized in-memory
+matrix is simpler, has no extra moving part, and is the baseline you must beat. The build-vs-buy question here
+is NumPy versus a vector DB, and the answer is usually NumPy until it stops scaling.
+
+**Applied to ML and LLM systems.** The retrieval core of RAG is normalize-once, matmul, partial-sort. Do not
+re-normalize per query: store the index already unit-length (float32), so cosine similarity collapses
+to a single `E @ q`. Then for top-k never `np.sort` the whole score vector (O(N log N)); `np.argpartition`
+is O(N), guaranteeing only that the k largest land in the tail, which is all you need before a small final sort.
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0)
+N, D, k = 100_000, 768, 5
+raw = rng.random((N, D), dtype=np.float32)
+
+# Normalize ONCE at index-build time; store the unit-length matrix:
+E = raw / np.linalg.norm(raw, axis=1, keepdims=True)   # (N, D) float32, ||row|| == 1
