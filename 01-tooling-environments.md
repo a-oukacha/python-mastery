@@ -270,3 +270,71 @@ gpu = [
     "transformers>=4.46",         # version-locked against torch
     "accelerate>=1.1",
 ]
+
+# Pin CUDA wheels to NVIDIA's index so they're never resolved from plain PyPI.
+[[tool.uv.index]]
+name = "pytorch-cu124"
+url = "https://download.pytorch.org/whl/cu124"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu124" }
+```
+
+```bash
+uv sync                 # slim: fastapi + httpx only → the lightweight inference pod
+uv sync --extra gpu     # fat: + CUDA torch/transformers → the training / GPU box
+```
+
+## Senior reflexes
+
+- For a new project, run `uv init --package`, then `uv add`. Never `pip install` into a global Python;
+  this single habit prevents most dependency-hell problems.
+- Run anything via `uv run` instead of activating the venv. The venv still exists; you simply stop
+  managing it manually. Activation is for interactive shells, not scripts or CI.
+- Adding a dependency means `uv add X`, not editing `pyproject.toml` by hand. `uv add` re-resolves and
+  re-locks atomically, whereas hand-editing leaves the lock stale.
+- CI uses `--frozen` everywhere (`uv sync --frozen`). If it errors, the lock is out of date, which is
+  a signal rather than an inconvenience.
+- One quick test for any repo: is there a committed `uv.lock` (or `poetry.lock`)? No lockfile means no
+  reproducible build, so every deploy becomes unpredictable.
+
+## Anti-patterns and gotchas
+
+- **`pip install` with no venv active.** You have just mutated the global or system Python. The next
+  project's incompatible dependency then clobbers this one, which is the exact cross-project breakage
+  the JVM classpath made impossible. Fix: always `uv add`, which creates and uses `.venv` for you.
+- **Treating `.venv/` like `target/`, as something to commit or carry.** It is machine-specific and
+  re-derivable from the lock, so gitignore it. Committing it is like committing your local `~/.m2`.
+- **Hand-editing `uv.lock`** or fixing a conflict in it. It is generated; edit `pyproject.toml` and
+  re-run `uv lock`. Manual edits silently desync intent from fact.
+- **Pinning every dependency to `==` in `pyproject.toml`.** That is the lockfile's job. Use ranges
+  (`>=`) for intent in `pyproject.toml` and let `uv.lock` hold the exact pins. Over-pinning intent
+  causes unsolvable resolutions later, much like `==`-pinning every line in a Maven BOM.
+- **Flat layout combined with running from the repo root.** `import myproj` resolves to `./myproj`
+  instead of the installed package, so tests pass against unpackaged code that breaks in production.
+  Fix: use the src-layout.
+- **Assuming `mypy` ran because the code ran.** Python executes untyped, so mypy is a separate gate,
+  unlike `javac`. If CI does not run `mypy`, your type hints are decoration (ch. 10).
+- **Mixing `pip install` into a `uv`-managed env.** `pip` does not update `uv.lock`, so your env
+  drifts from the lockfile invisibly. Stay within `uv add` and `uv sync`.
+
+## Practice
+
+1. **(Microservice)** Scaffold the FastAPI `payments-svc` above with `uv init --package`. Add
+   `fastapi`, `uvicorn[standard]`, `pydantic` as runtime deps and `pytest`, `mypy`, `ruff` as dev
+   deps. Configure `ruff` (`select = ["E","F","I","UP","B"]`) and `mypy` (`strict = true`) in
+   `pyproject.toml`. Make all four gates pass: `uv run ruff check && uv run ruff format --check &&
+   uv run mypy src && uv run pytest`. Confirm `uv.lock` exists and `.venv/` is gitignored.
+
+2. **(LLM-backed service)** Add `httpx` and write a typed client wrapping a model endpoint. Run
+   `uv tree` and find every transitive dependency `httpx` pulled in. Then run `uv lock --upgrade`
+   and `git diff uv.lock`, reading the diff as you would a dependency-bump PR. Which transitives moved,
+   and would your `>=` ranges have allowed a major bump to slip through?
+
+3. **(Platform)** Write a multi-stage `Dockerfile` that copies `pyproject.toml` and `uv.lock` first,
+   runs `uv sync --frozen --no-dev` as a cached layer, then copies `src/`. Verify the image excludes
+   `pytest`, `mypy`, and `ruff`. Compare its build time on a code-only change versus a dependency
+   change, and explain why in terms of the Maven `dependency:go-offline` layer-caching pattern.
+
+Next: [02. Pythonic Style and Idioms](02-pythonic-style.md)
