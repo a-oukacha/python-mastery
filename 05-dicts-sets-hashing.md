@@ -276,3 +276,73 @@ def embed(prompt: str) -> list[float]:
     embedding_cache[k] = vec
     return vec
 
+# RAG dedup: collapse overlapping retrieved chunks by content hash
+def dedup_chunks(chunks: list[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for c in chunks:
+        h = hashlib.sha256(c.encode()).hexdigest()
+        if h not in seen:                           # O(1) membership, first-seen order kept
+            seen.add(h)
+            out.append(c)
+    return out
+```
+
+---
+
+## Senior reflexes
+
+- When counting things, use `Counter` rather than a hand-rolled `dict` with `if k in d`. `c.update(iterable)`
+  and `c.most_common(n)` are available.
+- When grouping into lists or sets, use `defaultdict(list)` or `defaultdict(set)`. The `if key not in`
+  pattern is a Java habit worth dropping.
+- For `x in collection` inside a loop, make `collection` a `set`. List membership is O(n), and a single
+  `set(...)` brings it to O(1).
+- For two configurations where one wins, use `a | b` for a merged copy, or `ChainMap(a, b)` for a live layered view.
+- Before writing `__eq__` by hand, check whether `@dataclass(frozen=True)` or `NamedTuple` provides
+  it for you. If you must write it, you also owe a matching `__hash__` (ch12).
+- For ordered and diffable JSON, you already have it: the dict is insertion-ordered. Do not reach
+  for `OrderedDict` unless you need order-sensitive `==` or `move_to_end` (for LRU caches).
+
+---
+
+## Anti-patterns and gotchas
+
+- Using `{}` when you meant a set. `empty = {}` is a dict. The empty set is `set()`. This causes silent type
+  confusion downstream.
+- `defaultdict` poisoning. Reading a missing key inserts it. Probing a `defaultdict(list)` in
+  a conditional silently grows it with empty values; iterate a snapshot or use `.get`. This is the same surprise as
+  `computeIfAbsent` mutating on a read you assumed was pure.
+- Breaking the hash contract. Mutating an object after using it as a key, or overriding `__eq__`
+  without `__hash__`, makes entries unreachable: the dict still contains the key but `d[k]` raises
+  `KeyError`. This is identical to the Java `equals`-without-`hashCode` bug, and equally silent.
+- Preferring `set([1,2,3])` over `{1, 2, 3}`. The literal is faster and clearer; the constructor builds an
+  intermediate list first. For an empty set, however, the constructor is unavoidable.
+- Relying on `set` order. Sets are unordered and hash-salted per process, so iteration order can
+  change between runs. For order-preserving deduplication, use `dict.fromkeys(seq)`.
+- Cargo-culting `OrderedDict`. Since 3.7 a plain `dict` is ordered; `OrderedDict` is now only for
+  order-sensitive equality or LRU reordering (`move_to_end`).
+- The `Counter` subtraction surprise. `c - other` drops zero and negative counts (multiset
+  subtraction). Use `c.subtract(other)` if you want negatives kept.
+
+---
+
+## Practice
+
+1. **Term-frequency report (Counter and comprehension).** Given a list of documents, build a global
+   `Counter` of term frequencies and a `dict[str, Counter]` of per-document frequencies. Return the top
+   10 content words after removing a stopword set via `Counter` subtraction. Verify that `+` drops the
+   zeroed tallies.
+
+2. **Vocabulary diff across corpora (set algebra).** You have two NLP corpora as token lists. Using
+   only set operators, report the terms unique to corpus A, the terms unique to B, and the shared terms, each in
+   one line. Then measure performance: time `term in vocab_list` against `term in vocab_set` over 100k lookups and
+   confirm the O(n) versus O(1) gap.
+
+3. **Inverted index with single-lookup inserts (setdefault and defaultdict).** Build `word -> set(doc_ids)`
+   two ways, once with `setdefault` and once with `defaultdict(set)`, and confirm identical results.
+   Then break it: use a non-frozen dataclass key, mutate a field after insertion, and observe the
+   lookup fail. Explain why `frozen=True` prevents this, tying it back to the `__hash__`/`__eq__` contract
+   (ch12).
+
+Next: [06. Unicode, Text vs Bytes](06-unicode-text-bytes.md)
