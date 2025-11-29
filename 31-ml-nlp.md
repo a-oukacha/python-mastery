@@ -274,3 +274,72 @@ raw = rng.random((N, D), dtype=np.float32)
 
 # Normalize ONCE at index-build time; store the unit-length matrix:
 E = raw / np.linalg.norm(raw, axis=1, keepdims=True)   # (N, D) float32, ||row|| == 1
+
+# Query time: normalize q, then cosine == one matmul (no per-row norm):
+q = rng.random(D).astype(np.float32)
+q /= np.linalg.norm(q)
+scores = E @ q                                          # (N,) cosine sims, one C kernel
+
+# O(N) top-k: argpartition drops the k largest into the tail, then sort just those k:
+top = np.argpartition(scores, -k)[-k:]                 # k largest indices, unsorted
+top = top[np.argsort(scores[top])[::-1]]               # sort only k, descending
+print(top, scores[top])                                # chunk ids + similarities
+```
+
+---
+
+## Senior reflexes
+
+- When you see a `for` over an array, stop. Ask what the whole-array expression is before typing the
+  loop body. The loop is the smell; the vectorized form is the fix.
+- For `df.iterrows()` or `df.apply(axis=1)`, reach for a vectorized column op or a `.str`/`.dt` accessor
+  first. Row-wise apply is the pandas cardinal mistake in disguise.
+- For a wrong numeric answer from a 2-D op, check `axis`. `axis=0` (down columns) versus `axis=1` (across
+  rows) is the usual culprit.
+- When memory grows unexpectedly, check `.dtype` and whether you made a copy. The float64 default and accidental
+  copies are the two usual suspects; `astype(np.float32)` and views fix most of it.
+- For cosine search, normalize rows once (`/ np.linalg.norm(E, axis=1, keepdims=True)`),
+  after which it is a single `E @ q`. Never loop the rows.
+- When data changes unexpectedly, it was a view. Slicing shares memory; add `.copy()` when you need
+  isolation.
+
+---
+
+## Anti-patterns and gotchas
+
+- The Python `for` over an ndarray. The cardinal mistake. Correct, and 10 to 100 times too slow because each
+  iteration pays the interpreter tax. Replace it with a whole-array expression.
+- `iterrows` or row-wise `apply` for something vectorizable. The same mistake in pandas form. Use `df["a"] +
+  df["b"]`, not a loop, and `df["x"].str.lower()`, not `apply`.
+- Ignoring the float64 default. `np.array([...])` of floats is float64; your model wants float32.
+  This doubles memory and bus traffic for nothing. Set `dtype=` at creation.
+- Accidental `object` dtype. Mixing types (`np.array([1, "x"])`) or non-numeric data quietly
+  produces an `object` array, back to interpreted speed with no vectorization. Always verify `.dtype`.
+- View-versus-copy confusion. Mutating a slice mutates the parent, because it is a view; expecting a copy and
+  getting a view, or the reverse, corrupts data. Use `.copy()` to be explicit, and check `.base`.
+- Wrong `axis`. Normalizing or aggregating along the wrong axis gives plausible-but-wrong numbers
+  that pass every type check, a silent correctness bug. Verify against `.shape`.
+- Re-normalizing inside the hot loop. Computing `np.linalg.norm(row)` per row in a loop is the
+  slow path; normalize the whole matrix once with broadcasting, then matmul.
+
+---
+
+## Practice
+
+1. **Beat the loop (ML pipeline).** Build a `(100_000, 384)` float32 random embedding matrix and a
+   query vector. Write `cosine_loop` and `cosine_vectorized`, assert they agree with `np.allclose`, and
+   print the speedup ratio. Then add top-k with `np.argpartition`. The goal is to observe the gap of 50 times or more and the
+   one-line vectorized form on your own machine.
+
+2. **De-loop a feature table (ML pipeline).** Given a `DataFrame` of `[doc_id, raw_text, token_count]`,
+   add columns `clean_text` (strip and lowercase via `.str`), `log_tokens` (`np.log1p`), and `is_long`
+   (`token_count > median`), without `iterrows` or `apply`. Then write the `iterrows` version and
+   time both to prove the vectorized one wins.
+
+3. **Chunk, batch, embed, retrieve (NLP pipeline).** Implement `chunk_text` with overlap, batch the
+   chunks through a `fake_embed` stand-in (recall ch17 batching), `vstack` into an index matrix, and run
+   the vectorized cosine search to return the top-3 chunks for a query. Verify the index is `float32`
+   and contiguous (`.flags['C_CONTIGUOUS']`). As a bonus, handle a `"café"`-style non-ASCII chunk and
+   confirm it survives the pipeline (recall ch06).
+
+Next: [32. Capstone: LLM-Backed Microservice](32-capstone.md)
