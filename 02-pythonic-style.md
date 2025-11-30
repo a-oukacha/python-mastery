@@ -296,3 +296,78 @@ messages = [
     if text.strip()                                   # falsy "" and "   " filtered out
 ]
 
+reply = '```json\n{"action": "refactor", "files": 3}\n```'  # models love fencing their JSON
+core = reply.strip().removeprefix("```json").removesuffix("```").strip()  # 3.9+ removeprefix/suffix
+
+try:                                                  # EAFP: just parse it; don't LBYL-sniff the text
+    parsed = json.loads(core)
+except json.JSONDecodeError:
+    parsed = {"action": "raw", "text": reply}         # graceful fallback, not a crash
+
+>>> [m["role"] for m in messages], parsed["action"]
+(['user', 'user'], 'refactor')
+```
+
+---
+
+## Senior reflexes
+
+- When reaching to check `if x != null && !x.isEmpty()`, write `if x:`. If you specifically need to
+  separate absent from empty, that is when `is None` earns its place.
+- When about to write a `for i in range(len(xs))` loop, stop. You want `for x in xs`, or
+  `enumerate(xs)` if you genuinely need the index, or `zip(xs, ys)` for parallel iteration.
+- For two collections walked by a shared index, use `zip` rather than parallel indexing.
+- When building a list with `result = []; for ...: result.append(...)`, first ask whether it is a
+  comprehension. If the body is one transform plus an optional filter, it is.
+- When pre-checking before a dict or attribute access, try the access and catch the `KeyError` or
+  `AttributeError`, or use `dict.get(k, default)` or `getattr(o, name, default)`.
+- When about to concatenate in `String.format` style, use an f-string. Reach for `{x=}` in log and
+  debug lines.
+- When swapping or returning two values, use tuple unpacking (`a, b = b, a`; `return lat, lon`) with
+  no temporary.
+
+---
+
+## Anti-patterns and gotchas
+
+- **`== None` instead of `is None`.** `None` is a singleton, so identity is the correct and faster
+  check, and `==` can be overridden to lie. Ruff flags this. Always use `is None` and `is not None`.
+- **`len(seq) == 0` or `len(seq) > 0`.** Use truthiness: `if not seq:` or `if seq:`. The verbose form
+  reads as a lack of trust in the language.
+- **Truthiness on values where `0` or `""` is valid data.** `if not count:` treats a legitimate
+  `count == 0` as missing. When zero or empty is a real value, check `is None` explicitly. This is the
+  one place the truthiness reflex causes problems.
+- **LBYL with a race window.** In `if os.path.exists(p): open(p)`, the file can vanish between the two
+  calls (TOCTOU). The EAFP form, `try: open(p) except FileNotFoundError:`, is both Pythonic and
+  correct.
+- **Bare `except:` or `except Exception:` to be safe.** This swallows `KeyboardInterrupt`,
+  `SystemExit`, and the bug you needed to see. Catch the specific exception; errors should never pass
+  silently.
+- **`for i in range(len(xs)):` then `xs[i]`.** This is the C/Java index loop. Iterate the object
+  directly, and use `enumerate` only when you truly need `i`.
+- **camelCase function names or one-class-per-file ceremony.** PEP 8 uses `snake_case` for functions
+  and variables, and modules group related code; do not transliterate Java packaging conventions.
+- **Over-stuffed comprehensions.** A triple-nested comprehension that needs a comment is worse than a
+  plain loop. Flat is better than nested, and readability counts.
+
+---
+
+## Practice
+
+1. **Refactor the Java transliteration.** Take `clean_tokens_javaish` above and, without looking at
+   the Pythonic version, rewrite it using truthiness, `in`, direct iteration, a generator pipeline,
+   and `dict.fromkeys` for dedupe. Diff against the provided solution and note every Java reflex you
+   reproduced. (NLP pipeline)
+
+2. **EAFP a config loader.** Write `get_setting(cfg: dict, *keys, default)` that walks a nested dict
+   (`get_setting(cfg, "db", "pool", "size", default=10)`) using EAFP: attempt the chained lookups,
+   catch `KeyError` and `TypeError`, and return `default`. Then write the LBYL version with `in`-checks
+   at each level and argue which one you would ship. (Microservice)
+
+3. **Comprehension versus Stream translation.** Given `tokens: list[str]` and
+   `embeddings: list[list[float]]`, produce `{token: vector}` for every non-stopword token, using a
+   dict comprehension with `zip(tokens, embeddings, strict=True)`. Then write the lazy generator
+   variant that yields `(token, vector)` pairs without building the dict, and explain when you would
+   prefer it on a large corpus. (NLP / ML pipeline, see ch17)
+
+Next: [03. The Data Model and Dunder Methods](03-data-model.md)
