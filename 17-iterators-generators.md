@@ -139,3 +139,74 @@ first5 = list(itertools.islice(evens, 5))           # [0, 2, 4, 6, 8] — bounde
 `count` never ends; `islice` is the lazy `LIMIT`. You can hold an infinite generator and only
 ever realize the slice you ask for.
 
+### `yield from`: delegate to a subgenerator (Java's `flatMap`)
+
+```python
+def chain(*iterables):
+    for it in iterables:
+        yield from it          # flatten: drive each sub-iterable in turn
+
+print(list(chain("AB", range(2))))   # ['A', 'B', 0, 1]
+```
+
+`yield from sub` pauses the outer generator and lets `sub` yield straight through to the consumer
+until it is exhausted, then resumes. It also propagates a subgenerator's `return` value, which
+matters for classic coroutines (ch21 covers async generators).
+
+### The `itertools` toolkit (Python's `Stream` operators)
+
+```python
+import itertools as it
+
+it.count(10, 5)                 # 10, 15, 20, ...    infinite counter
+it.chain(a, b, c)               # concatenate iterables lazily
+it.islice(src, 2, 10, 2)        # lazy slice: start, stop, step
+it.groupby(sorted_rows, key)    # runs of consecutive equal keys (input must be sorted by key!)
+g1, g2 = it.tee(src, 2)         # two independent iterators over one source (buffers!)
+```
+
+Note that `groupby` only groups adjacent equal keys, so sort by the key first, exactly as SQL
+`GROUP BY` needs an `ORDER BY` for streaming. `tee` buffers items consumed by one branch but not
+the other, so two branches that drift far apart can exhaust memory.
+
+---
+
+## In practice: a streaming NLP corpus pipeline (cf. ch31, ML/NLP)
+
+A 40-gigabyte `corpus.jsonl` (one JSON document per line) must be read, cleaned, tokenized, and
+batched for a model without ever loading the file into memory. Each stage is a generator that
+pulls from the previous one. Data flows one document at a time, and memory stays flat regardless
+of file size.
+
+```
+file lines ──▶ read_jsonl ──▶ clean ──▶ tokenize ──▶ batched ──▶ model.encode
+ (40 GB on    (1 dict at     (1 str)   (1 list of    (1 list of   (one batch
+  disk)        a time)                  tokens)       N docs)       in RAM)
+   └── lazy ──────┴────────────┴──────────┴────────────┴──── each stage pulls one item upstream ──┘
+```
+
+```python
+import json, re, itertools
+from collections.abc import Iterator
+
+def read_jsonl(path: str) -> Iterator[dict]:
+    with open(path, encoding="utf-8") as f:
+        for line in f:                       # iterating a file = lazy line-by-line, never .read()
+            line = line.strip()
+            if line:
+                yield json.loads(line)
+
+def clean(docs: Iterator[dict]) -> Iterator[str]:
+    for doc in docs:
+        text = doc.get("text", "")
+        text = re.sub(r"\s+", " ", text).strip().lower()   # normalize whitespace + case
+        if text:                                            # filter empties (Stream.filter)
+            yield text
+
+def tokenize(texts: Iterator[str]) -> Iterator[list[str]]:
+    for text in texts:
+        yield re.findall(r"[a-zà-ÿ0-9]+", text)             # map: str -> list[str]
+
+def batched(items: Iterator, size: int) -> Iterator[list]:
+    it = iter(items)
+    while batch := list(itertools.islice(it, size)):        # pull `size` at a time, lazily
