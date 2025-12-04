@@ -170,3 +170,89 @@ def describe(point):
 
 # Class patterns destructure by attribute (and by position via __match_args__)
 from dataclasses import dataclass
+@dataclass
+class User: id: int; role: str
+
+def gate(u):
+    match u:
+        case User(role="admin"):         # keyword sub-pattern
+            return "full access"
+        case User(id=uid, role="user"):  # capture uid
+            return f"limited access for {uid}"
+```
+
+**Mapping patterns** match on dict shape, which is the central feature for JSON and tool-call
+payloads. A mapping pattern matches a subset of keys (extra keys are fine), and `**rest` captures
+the remainder:
+
+```python
+def route(req: dict):
+    match req:
+        case {"type": "book", "api": 2, "authors": [*names]}:
+            return names
+        case {"type": "book", "author": name}:
+            return [name]
+        case {"type": "movie", "director": name, **rest}:
+            return name, rest            # rest = all other keys
+        case {"type": kind}:
+            raise ValueError(f"unhandled {kind!r}")
+        case _:
+            raise ValueError("not a record")
+```
+
+### `for…else` / `while…else` / `try…else`
+
+The `else` on a loop runs only if the loop completed without a `break`, meaning the loop finished
+with no early exit. It replaces the `found`-flag idiom.
+
+```python
+def find_admin(users):
+    for u in users:
+        if u.role == "admin":
+            break
+    else:
+        raise LookupError("no admin found")   # only if no break fired
+    return u
+
+# try…else: code that runs ONLY if no exception was raised — keeps the try body minimal
+try:
+    conn = pool.acquire()
+except PoolExhausted:
+    log.warning("pool exhausted")
+    raise
+else:
+    use(conn)        # not inside try → its exceptions aren't caught by the except above
+```
+
+---
+
+## In practice: a database transaction manager and match-based request routing
+
+Consider a microservice data layer. The goal is a transaction boundary that commits on success,
+rolls back on any exception, and always releases the connection: the explicit, testable version
+of Spring's `@Transactional` (ch26 covers SQLAlchemy sessions properly; this shows the shape).
+
+```python
+import contextlib
+
+@contextlib.contextmanager
+def unit_of_work(pool):
+    """acquire → (commit | rollback) → release. Deterministic, visible, testable."""
+    conn = pool.acquire()                        # __enter__: setup
+    tx = conn.begin()
+    try:
+        yield conn                               # hand the session to the with-body
+    except Exception:
+        tx.rollback()                            # any failure → roll back
+        raise                                    # re-raise: caller still sees the error
+    else:
+        tx.commit()                              # only commit if body succeeded
+    finally:
+        pool.release(conn)                       # ALWAYS release, even on rollback
+
+# usage — the boundary is a visible block, not a hidden annotation
+def transfer(pool, src, dst, amount):
+    with unit_of_work(pool) as conn:
+        conn.execute("UPDATE acct SET bal = bal - ? WHERE id = ?", (amount, src))
+        conn.execute("UPDATE acct SET bal = bal + ? WHERE id = ?", (amount, dst))
+    # commit happened here if no exception; rollback + raise otherwise
