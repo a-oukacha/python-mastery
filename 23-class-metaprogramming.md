@@ -184,3 +184,65 @@ One caveat is pure Python, with no Java analog: registration is import-driven. A
 
 **Operations and platform.** Metaprogramming runs at import time, so it directly shapes cold start. A registry that imports a hundred handler modules eagerly adds that to every container's startup latency; measure it, and prefer lazy or explicit discovery for large plugin trees. Because the wiring is implicit, make it observable: log registrations, or expose `GET /handlers` listing `registry.keys()` so operators can confirm a deploy actually loaded the handler it shipped. A missing handler is a silent `import` that did not happen, not a crash.
 
+**Architecture.** The escalation ladder is a governance tool: it bounds how clever any one engineer can be. Standardize on `__init_subclass__` for registration and validation, class decorators for cross-cutting enhancement, and treat "we need a metaclass" as a design-review trigger, not a PR detail. Frameworks (SQLAlchemy's declarative base, Pydantic v2's model machinery, `enum`, `abc`) do use metaclasses, and the lesson is that metaclasses should be implementation details users never type. Your own code should expose a base class to subclass or a decorator to apply, never `metaclass=`.
+
+**Applied to ML and LLM systems.** An agent's tools are a registry-by-name problem: the LLM emits a tool name, and you dispatch to code. Make `__init_subclass__` do the wiring so that defining a tool class registers it, with no central `if name == ...` ladder and no manual dict to forget. Prefer the hook over a metaclass here for the same reason as handlers: tools often also subclass `ABC` or a Pydantic `BaseModel` for argument schemas, and a metaclass would collide, while the hook stays out of the MRO.
+
+```python
+from __future__ import annotations
+from abc import abstractmethod
+
+class Tool:
+    registry: dict[str, type["Tool"]] = {}
+
+    def __init_subclass__(cls, /, *, name: str, **kwargs):
+        super().__init_subclass__(**kwargs)
+        if name in cls.registry:                       # fail at import, not mid-conversation
+            raise TypeError(f"duplicate tool {name!r}")
+        cls.name = name
+        cls.registry[name] = cls
+
+    @abstractmethod
+    def run(self, **args) -> str: ...
+
+    @classmethod
+    def call(cls, name: str, **args) -> str:           # what the agent loop invokes
+        return cls.registry[name]().run(**args)
+
+class GetWeather(Tool, name="get_weather"):
+    def run(self, *, city: str) -> str: return f"{city}: 21°C, clear"
+
+class AddNumbers(Tool, name="add"):
+    def run(self, *, a: int, b: int) -> str: return str(a + b)
+
+# The agent decided on a tool_use; you just dispatch by name:
+print(Tool.call("get_weather", city="Paris"))   # → Paris: 21°C, clear
+print(sorted(Tool.registry))                     # → ['add', 'get_weather']
+```
+
+## Senior reflexes
+
+- To make every subclass self-register or self-validate, use `__init_subclass__`. Do not consider a metaclass.
+- To enhance classes that do not share a base, or to add an aspect, use a class decorator (the `@Around` or `@dataclass` instinct).
+- When you are about to write a metaclass, stop. Can a base-class hook or a decorator do it? If you cannot articulate why only `type.__new__` works (almost always `__slots__` or `__prepare__` namespace control), you do not need one.
+- When two classes in a hierarchy use metaclasses and the module will not import, you have hit the metaclass conflict. The fix is usually to delete a metaclass and drop to a lower rung.
+- When a handler exists but never fires, it is in a module nothing imports. Add explicit package discovery at startup; registration is import-driven.
+
+## Anti-patterns and gotchas
+
+- Metaclass by default (the Java-framework reflex). Reaching for the heaviest tool because that is what bytecode generation and APT felt like in Java. The result is metaclass conflicts the first time a class also needs `ABC` or `Generic`, plus a codebase only the author understands.
+- Naming the hook's first argument `cls` and treating it as the defining class. It is the new subclass. Setting state while believing you are on the base silently scopes it per subclass (sometimes the intent, but know which).
+- Forgetting `super().__init_subclass__(**kwargs)`. This quietly breaks any other class in the MRO that also implements the hook; bugs appear only under multiple inheritance, far from the cause (ch15).
+- Trying to set `__slots__` from `__init_subclass__` or a decorator. This has no effect, because the class is already built. `__slots__` must be in the namespace before `type.__new__` runs, so only a metaclass or a class-factory function can configure it dynamically.
+- Assuming that definition order equals registration order across modules. Registries fill in import order, which import graphs and lazy loaders make non-obvious. Never depend on it; key by name.
+- Silent registry collisions. Two subclasses claiming the same key, last write wins. Always raise on a duplicate at definition time, as the example does, to fail at import rather than in production.
+
+## Practice
+
+1. Serializer registry by format. Build a `Serializer` base whose subclasses register via `__init_subclass__(format="json")`, exposing `Serializer.for_format("json").dumps(obj)`. Add a duplicate-format guard that raises at class definition. Then write the same registry as a class decorator `@register("json")` and argue, in two sentences, which you would ship and why.
+
+2. Aspect via class decorator. Write `@retry(times=3)` as a class decorator that wraps every public method to retry on exception with backoff, the Spring `@Retryable` reflex in plain Python. Verify that it composes with the registry base from exercise 1 (decorator and base class on the same class) and explain why this composes cleanly where a second metaclass would not.
+
+3. Prove the ladder. Implement a small `MetaBunch`-style metaclass that generates `__slots__` from declared class attributes, then attempt the same with `__init_subclass__` and show, with a memory check via `sys.getsizeof` on a `__dict__`-having instance versus a slotted instance, why the hook cannot do it. This is the one job that justifies climbing to rung 3.
+
+Next: [24. FastAPI and ASGI Fundamentals](24-fastapi-asgi.md)
