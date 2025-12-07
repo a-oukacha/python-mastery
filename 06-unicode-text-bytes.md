@@ -192,3 +192,68 @@ def cache_key(text: str) -> str:
 
 The most damaging bug is truncating a prompt by character count to fit a context window:
 
+```python
+# 🚩 WRONG: naive char/byte truncation breaks token-budget logic
+prompt = user_text[:4000]          # "4000 chars ≈ tokens"? No. And may cut an emoji in half.
+
+# ✅ RIGHT: count tokens with the model's own tokenizer (ch. 31)
+import tiktoken                                  # OpenAI; HF: AutoTokenizer.from_pretrained(...)
+enc = tiktoken.get_encoding('cl100k_base')
+
+def truncate_to_tokens(text: str, max_tokens: int) -> str:
+    text = unicodedata.normalize('NFC', text)    # stable token counts across NFC/NFD inputs
+    ids = enc.encode(text)
+    return enc.decode(ids[:max_tokens])          # decode token IDs, never slice code points
+```
+
+The end-to-end reason this matters: one emoji can be 1 code point, 4 UTF-8 bytes, and several tokens.
+`'你好'` is 2 code points but 6 UTF-8 bytes. Bill, budget, and rate-limit on tokens; build cache
+keys on NFC and casefold; and never assume `len(str)` relates linearly to either bytes or tokens.
+
+## Tiered notes
+
+**Senior developer.** A `str` and a `bytes` object never compare equal and never concatenate. When you hit a
+`TypeError` while mixing them, you have found the exact boundary where an `.encode()` or `.decode()` belongs.
+Decode at the edge on input, keep `str` through your logic, and encode at the edge on output. This is the
+"Unicode sandwich." `errors='ignore'` is almost always a bug, because it deletes data silently. Prefer
+`'replace'` (visible) or `'strict'` (loud). For caseless user-facing comparison, use `casefold()` with
+`normalize('NFC', ...)`, never bare `lower()`.
+
+**Operations and platform.** The platform-default-encoding trap is a deployment bug: code that
+passed on a developer's Mac (UTF-8) corrupts data on a Windows host or a minimal container with a `C`/`POSIX`
+locale (ASCII). Set `PYTHONUTF8=1` (or `-X utf8`) and set `LANG`/`LC_ALL` to a UTF-8 locale in your base
+image and CI, and still pass `encoding=` explicitly in code as a second line of defence. A BOM written by
+a Windows tool (`utf-8-sig`) leaks `﻿` into the first field of your first record; strip it on
+ingest. Pin tokenizer and vocab files, since their byte content is part of your model contract.
+
+**Architecture.** Make "all text is UTF-8, normalized NFC at ingest" an explicit boundary contract,
+the same way you would standardize timestamps to UTC. Normalization belongs at the
+anti-corruption layer on input, applied once and deliberately, not scattered through services. Otherwise two services
+will disagree on whether `'café'` equals `'café'`, and your dedup, joins, and cache keys silently
+diverge. Choose NFC for storage (lossless, canonical) and reserve NFKC and diacritic-stripping for
+a separate search or index field (lossy), never overwriting the original.
+
+**Applied to ML and LLM systems.** The two Unicode mistakes that silently break an LLM service are budgeting on
+the wrong unit and using cache keys that do not collapse visually identical strings. A token budget must
+count tokens, not `len(str)` or `len(bytes)`: slice the model's token IDs, then decode, so you
+never cut through an emoji or combining mark. And your dedup or cache key must be `normalize("NFC",
+s).casefold()` so that `'Café'` (NFC), `'café'` (NFD), and `'CAFÉ'` all hit one entry. Use the provider's
+tokenizer (Anthropic: `client.messages.count_tokens(...)`; OpenAI: `tiktoken`); never approximate.
+
+```python
+import unicodedata
+
+def cache_key(s: str) -> str:
+    # Visually identical strings (NFC vs NFD, casing) collapse to ONE key.
+    return unicodedata.normalize("NFC", s).casefold()
+
+assert cache_key("Café") == cache_key("café") == cache_key("CAFÉ")  # NFC + casefold
+
+def truncate_to_token_budget(text: str, max_tokens: int, count) -> str:
+    """Truncate on a TOKEN boundary, never a code-point/byte boundary.
+    `count(s) -> int` wraps your real tokenizer (count_tokens / tiktoken)."""
+    text = unicodedata.normalize("NFC", text)   # stable counts across NFC/NFD inputs
+    if count(text) <= max_tokens:
+        return text
+    lo, hi = 0, len(text)                        # binary-search the longest prefix that fits
+    while lo < hi:
