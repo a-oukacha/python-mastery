@@ -215,3 +215,76 @@ def main() -> None:
 # NOT when another module imports it.
 if __name__ == "__main__":
     main()
+```
+
+Consider how the interpreter reads this file. When `app/main.py` is loaded, Python executes every
+top-level statement in order: the imports (which themselves run `orders.py` and `db.py`
+top-to-bottom and cache them in `sys.modules`, so a second import is a dict lookup rather than a
+re-run), then the `app = ` assignment, then `include_router`. Decorators like `@app.on_event` run at
+definition time; they are function calls that register the wrapped function. There is no framework
+hunting for a `main` method, because the module body did all the wiring as a side effect of being
+imported.
+
+The `if __name__ == "__main__":` guard is the closest thing to `public static void main`. When you
+run `python -m app.main`, Python sets that module's `__name__` to `"__main__"` and the guard fires.
+When `uvicorn app.main:app` imports the module to grab the `app` object, `__name__` is `"app.main"`,
+the guard is skipped, and you do not accidentally start a second server. This guard is not optional
+boilerplate. Without it, importing your module for testing or for the `app` object would execute your
+launch code.
+
+```text
+order_service/
+├── app/
+│   ├── __init__.py     # makes `app` a package (≈ a JAR's package declaration)
+│   ├── main.py         # entry module — the "main class" without a main method
+│   ├── db.py
+│   └── routers/
+│       ├── __init__.py
+│       └── orders.py
+└── pyproject.toml      # ≈ pom.xml / build.gradle (ch. 01)
+```
+
+A package is a directory; `import app.routers.orders` resolves to a filesystem path under `sys.path`.
+There is no sealed classpath fixed at launch. `sys.path` is a mutable list the running process can
+read and modify. That flexibility is both useful and hazardous (see Gotchas).
+
+## Tiered notes
+
+**Senior developer.** Internalize the rule that assignment never copies. When you need an independent
+object, request it explicitly: `b = a.copy()` (shallow) or `copy.deepcopy(a)` (deep). The Java habit
+of trusting that `int` and `String` simply copy has no Python analog. Small ints feel value-like only
+because they are immutable, so you cannot observe the sharing. The trap is reserved for mutable
+objects (lists, dicts, your domain models), where shared identity silently couples two parts of your
+code.
+
+**Operations and platform.** Ship the source plus a locked environment, not a fat JAR. The `.pyc`
+files in `__pycache__/` are a build-machine-local cache keyed by Python version and mtime; never
+depend on them as artifacts, since CPython rebuilds them transparently. Your real artifact is the
+source tree plus a pinned interpreter plus a frozen dependency set (the container image, ch. 01).
+Remember also that imports run code: a module that does expensive work at import time, such as opening
+database connections or reading config files, makes every `python -c`, every test collection, and
+every worker fork pay that cost. Push side effects into functions called from the `__main__` guard or
+a startup hook.
+
+**Architecture.** The import-runs-code model makes the module top-level the de-facto wiring layer;
+there is no separate DI container by default. This is convenient for small services and hazardous at
+scale: import order becomes load-bearing, and circular imports (A imports B imports A) are a failure
+mode the classpath never gave you. Architect modules so dependencies form a DAG. When you feel the
+pull toward a Spring-style container, reach for explicit composition, such as a `wire()` function or a
+library like `dependency-injector`, rather than letting import side effects become your application
+graph.
+
+**Applied to ML and LLM systems.** Because import runs top-to-bottom, a bare `import torch` or a model
+`.from_pretrained(...)` at module level pins gigabytes into every worker the instant the file is
+touched, which causes slow cold starts, OOM-killed pods, and serverless functions that time out before
+serving a single request. Keep the heavy dependency out of the import graph: do the `import` inside
+the function, and load the model exactly once through a cached factory so the process boots in
+milliseconds and only the first real call pays the warmup. This is also what a FastAPI
+`lifespan`/startup hook provides: it lets you preload deliberately after boot rather than as an import
+side effect.
+
+```python
+from functools import lru_cache
+
+@lru_cache(maxsize=1)
+def get_model():
