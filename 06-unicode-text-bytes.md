@@ -257,3 +257,68 @@ def truncate_to_token_budget(text: str, max_tokens: int, count) -> str:
         return text
     lo, hi = 0, len(text)                        # binary-search the longest prefix that fits
     while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if count(text[:mid]) <= max_tokens:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo]
+
+# Stand-in tokenizer (≈ words) so this block runs as-is; swap for the real one in prod.
+words = lambda s: len(s.split())
+print(truncate_to_token_budget("Café résumé 北京 🚀 over budget", 3, words))  # 'Café résumé 北京'
+```
+
+## Senior reflexes
+
+- On any I/O, your first move is to pass `encoding='utf-8'` to `open()`, `subprocess`, `requests`/`httpx`
+  decoding, and DB drivers. If you did not name a codec, a default named it for you.
+- A `TypeError: can't concat str to bytes` means you are straddling the wall. Insert the
+  `encode` or `decode` and decide which side this code lives on.
+- A `UnicodeDecodeError` on read means the wrong codec, or genuinely binary data. Do not reach for
+  `errors='ignore'`; find the real encoding (you must be told it) or use `'replace'` to see the damage.
+- When user text fails to match or dedup misses, apply `normalize('NFC', ...)` then `casefold()`. The
+  two strings look identical because they are different code-point sequences for the same glyph.
+- When counting characters for a budget, if it is for an LLM count tokens with the model's
+  tokenizer (ch. 31); if it is for display width, count graphemes (the `regex` or `grapheme` library), not
+  `len(str)`.
+- When truncating text, slice token IDs then decode, or slice on grapheme boundaries. Never use raw
+  `str[:n]`, which can split an emoji or combining mark into mojibake.
+
+## Anti-patterns and gotchas
+
+- Omitting `encoding=` on `open()`. This relies on the platform or locale default, giving different bytes on
+  Windows versus Linux and corruption in `C`-locale containers. Always pass it. (Fluent Python: "code that
+  runs on multiple machines should never depend on encoding defaults.")
+- Using `errors='ignore'`. This silently deletes unencodable characters, causing data loss with no signal. Use
+  `'replace'` or `'strict'`. The same applies to `.decode(..., errors='ignore')`.
+- Assuming `len(str)` equals characters equals bytes equals tokens. All four differ. `len('🚀')==1`,
+  but it is 4 bytes and one to two tokens; `len('🇫🇷')==2` but it is one grapheme. Token-budget code built on `len()` is wrong.
+- Comparing or storing un-normalized text. `'café' (NFC) != 'café' (NFD)` although they are identical on
+  screen, which breaks `==`, dedup, joins, cache keys, and DB unique constraints. Normalize to NFC at ingest.
+- Using NFKC (or diacritic-stripping) for storage. It is lossy: `'4²'` becomes `'42'`, `'½'` becomes `'1⁄2'`,
+  and `'café'` becomes `'cafe'`. This is fine for a search field but unacceptable as the canonical value.
+- Slicing `bytes` while expecting characters. A UTF-8 multibyte character split mid-sequence will not decode.
+  And `b[0]` is an `int`, not `b'c'`, a habit carried over from Java `byte[]` that causes trouble.
+- Guessing encoding silently. `latin-1` and `cp1252` decode anything without error, producing mojibake
+  rather than exceptions. You must be told the encoding; do not assume.
+
+## Practice
+
+1. **Mojibake hunt.** Take `text = 'café résumé 北京 🚀'`. Encode it to UTF-8, then `.decode('cp1252')`
+   and `.decode('latin-1')`. Show that no exception is raised and the result is garbage. Then write a
+   `safe_decode(b)` that tries UTF-8 first and falls back to `cp1252` on `UnicodeDecodeError` (the
+   "Leo's hack" from Fluent Python). Explain why detection is impossible without metadata.
+
+2. **Dedup that actually works.** Build a `dedup(texts: list[str]) -> list[str]` for a multilingual
+   corpus where `'Café'`, `'café'`, and `'café'` must collapse to one entry, but `'cafe'`
+   (no accent) must not. Use `normalize('NFC', ...)` and `casefold()` for the key while preserving
+   the first-seen original. Add a test proving that `'Straße'` and `'STRASSE'` dedup together.
+
+3. **Honest truncation for a token budget.** Given a 6 000-character multilingual prompt and a
+   2 000-token limit, write `fit_to_budget(text, max_tokens)` using a real tokenizer
+   (`tiktoken` or HF `AutoTokenizer`, ch. 31). Compare its output length against a naive
+   `text[:2000]`. Construct an input containing `'👨‍👩‍👧'` and `'café'` (NFD) where naive
+   character-slicing splits a grapheme or combining mark, and show that your token-based version does not.
+
+Next: [07. References, Mutability, Copies and GC](07-references-mutability-gc.md)
