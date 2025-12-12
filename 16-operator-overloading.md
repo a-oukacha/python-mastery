@@ -277,3 +277,73 @@ the whole corpus.
 
 ```python
 import numpy as np
+
+def normalize(M: np.ndarray) -> np.ndarray:        # unit vectors -> dot == cosine
+    return M / np.linalg.norm(M, axis=-1, keepdims=True)
+
+E = normalize(np.array([                            # corpus of 4 embeddings (dim 3)
+    [0.10, 0.90, 0.50], [0.99, 0.01, 0.10],
+    [0.12, 0.85, 0.49], [0.20, 0.20, 0.96],
+]))
+q = normalize(np.array([0.12, 0.88, 0.47]))         # the query embedding
+
+scores = E @ q                                      # all 4 cosine sims, one matmul
+top = np.argsort(-scores)[:2]                       # top-2 nearest, no Python loop
+print(np.round(scores, 3))                          # [1.    0.175 0.999 0.648]
+print(top.tolist(), np.round(scores[top], 3))       # [0, 2] [1.    0.999]
+```
+
+## Senior reflexes
+
+- When writing `a.add(b)` on a value type, reach for `__add__` if `+` is unambiguous for the
+  domain (vectors, money, intervals). If it is not, keep the named method; clarity is worth more
+  than brevity.
+- If a mixed-type `+` fails in one direction, where `v + [1,2]` works but `[1,2] + v` raises, you
+  forgot `__radd__`. For commutative operations, `__radd__ = __add__` (or `return self + other`)
+  is the fix.
+- If `==` returns surprising results across types, your `__eq__` returns `False` instead of
+  `NotImplemented`. Switch it, and let the identity fallback handle the rest.
+- If defining `__eq__` made the type unhashable, that is expected, because `__eq__` nulls
+  `__hash__`. Add `__hash__` back, over the same fields, if the object goes in a set or dict.
+- If vector math is slow at scale, stop hand-rolling it; `import numpy as np` and vectorize.
+- The first move for a sequence type is to implement `__len__` and `__getitem__` (with the
+  `slice` branch). Iteration, `in`, and slicing largely follow from those two.
+
+## Anti-patterns and gotchas
+
+- **Mutating an operand in an infix dunder.** Code such as
+  `def __add__(self, o): self._c += ...; return self` causes aliasing bugs and breaks `a + b`
+  semantics. Infix operations return new objects. Only `__iadd__` may mutate, and only for
+  genuinely mutable types.
+- **Returning `False` or raising instead of `NotImplemented`.** This defeats reflected dispatch
+  and the identity fallback, so `a == b` misbehaves across types. Return the sentinel, and do not
+  confuse it with `NotImplementedError`, the exception for abstract stubs, which crashes the
+  operation if raised.
+- **Forgetting `__hash__` after `__eq__`.** Instances silently become unhashable, and
+  `set(vectors)` raises `TypeError` at runtime, far from the cause (ch12).
+- **Overloading for cleverness.** `pipeline | step` has a clear meaning; `user @ role` and
+  `order + discount` are puzzles. If a reader cannot predict the result, use a named method.
+- **Slicing that returns the wrong type.** A `__getitem__` that delegates a slice straight to the
+  inner array returns an `array`, not a `Vector`, which breaks downstream `@` and `abs()`. Wrap
+  it in `type(self)(...)`.
+- **Writing your own type at production scale.** A pure-Python `Vector` for batched embeddings is
+  correct but far too slow. That is NumPy's role; your type is a teaching and glue object.
+
+## Practice
+
+1. **Embedding distance metrics.** Extend `Embedding` with `__sub__` and a `distance(other)`
+   helper, then implement Euclidean distance as `abs(a - b)`. Add `__rmatmul__`-backed support so
+   that `weights @ embedding` works where `weights` is a plain `list`. Verify that
+   `[1,2,3] @ Embedding([1,1,1]) == 6.0`.
+
+2. **A sliceable token window.** Build a `TokenWindow(sequence)` for an NLP pipeline supporting
+   `len()`, integer indexing, and slicing that returns a `TokenWindow` rather than a list. Make
+   `+` concatenate two windows and `==` compare contents. Confirm that `window[2:5]` is itself a
+   `TokenWindow` and that `window[1.0]` raises `TypeError` (use `operator.index`).
+
+3. **NumPy crossover.** Reimplement `cosine_similarity` for a batch of document embeddings as a
+   single NumPy expression, `(D @ q) / (norms * |q|)`. Benchmark it against a Python loop over your
+   `Embedding` type for 10k documents with `timeit`, and write one sentence explaining the gap;
+   that is the build-versus-buy line in numbers (ch04, ch31).
+
+Next: [17. Iterators, Generators and Lazy Pipelines](17-iterators-generators.md)
