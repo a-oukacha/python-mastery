@@ -288,3 +288,75 @@ from functools import lru_cache
 
 @lru_cache(maxsize=1)
 def get_model():
+    # Heavy import lives HERE, not at module top — boot stays instant.
+    import time  # stand-in for `import torch`
+    print("loading model (first call only)...")
+    time.sleep(2)                       # stand-in for ~GBs of weights
+    return {"weights": "🧠", "version": 1}
+
+def embed(text: str) -> int:
+    model = get_model()                 # warms once; cached thereafter
+    return len(text) * model["version"]
+
+if __name__ == "__main__":
+    print(embed("cold"))                # pays the 2s load
+    print(embed("warm"))                # instant — same cached object
+```
+
+## Senior reflexes
+
+- When you see `=` with a mutable on the right, ask whether you want a new object or another label.
+  If new, call `.copy()` or `deepcopy()` explicitly. The default is to share.
+- Reach for the REPL or `python -c` to settle any question about what a construct does rather than
+  reasoning about it; the feedback loop is sub-second.
+- Use `dis.dis(fn)` when you need to know what the interpreter does, but expect no JIT, so optimize by
+  doing less work in Python rather than by warming a path.
+- Put every script's executable body under `if __name__ == "__main__":` so the file is safe to import.
+  Treat its absence as a warning sign.
+- Suspect import side effects first when a service is slow to start, tests are slow to collect, or
+  behavior changes depending on import order.
+- Use `is` only for `None`, sentinels, and identity; use `==` for value. Write `x is None`, never
+  `x == None`.
+
+## Anti-patterns and gotchas
+
+- **The aliasing bug, transferred from Java's primitive intuition.** A developer copies a config dict
+  with `cfg2 = cfg1`, mutates `cfg2`, and watches `cfg1` change underneath a different request handler.
+  In one production incident, a shared default `settings` dict mutated per-request leaked one tenant's
+  feature flags into another's responses, a multi-tenant data bug rooted entirely in the assumption
+  that assignment copies. Fix: `cfg2 = copy.deepcopy(cfg1)`, and prefer immutable config objects.
+
+- **The mutable default argument.** In `def handler(items=[]):`, the list is created once, at
+  function-definition time as a module-level side effect, and shared across every call. Java has no
+  equivalent because default values are not a feature there. The list accumulates state between
+  requests. Fix: `def handler(items=None): items = items or []`. Java developers typically encounter
+  this once, often in production.
+
+- **Heavy work at import time.** A module that opens a database connection or loads a 2 GB model at top
+  level to be ready. Every test run, every `--help`, and every forked worker then pays for it, and an
+  import-time failure crashes startup with a stack trace pointing at an `import` line rather than your
+  logic. Fix: lazy-init inside functions or startup hooks, and keep the module top-level to definitions
+  and cheap wiring.
+
+- **Forgetting the `__main__` guard.** A worker module with a bare `app.run()` at the bottom. The
+  moment a test or another service imports it for a helper, it tries to bind a port and blocks or
+  crashes. Always guard the executable body.
+
+## Practice
+
+1. **(Microservice)** Build the `order_service/` package above for real: `main.py`, `db.py`,
+   `routers/orders.py`, with `__init__.py` files. Add a `print("loading", __name__)` at the top of
+   each module, then (a) run `python -m app.main` and (b) run `uvicorn app.main:app`. Observe the
+   load order and confirm the `__main__` guard fires only in case (a). Explain why each line printed.
+
+2. **(ML pipeline)** Write `featurize(rows, cache={})` with a mutable default `cache`. Call it twice
+   with different `rows`. Demonstrate the shared-state bug, then fix it two ways: `cache=None` with
+   in-body init, and a module-level `functools.lru_cache`. Compare the semantics.
+
+3. **(LLM-backed service)** Write a 15-line module that, at import time, simulates loading an expensive
+   resource (`time.sleep(2)` standing in for a model load) at top level. Measure import cost with
+   `python -c "import yourmod"`. Refactor the load behind a `get_model()` function with
+   `functools.cache`, prove import is now instant, and explain how this maps to a FastAPI `startup`
+   hook versus module top-level.
+
+Next: [01. Professional Tooling and Environments](01-tooling-environments.md)
