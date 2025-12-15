@@ -256,3 +256,89 @@ def transfer(pool, src, dst, amount):
         conn.execute("UPDATE acct SET bal = bal - ? WHERE id = ?", (amount, src))
         conn.execute("UPDATE acct SET bal = bal + ? WHERE id = ?", (amount, dst))
     # commit happened here if no exception; rollback + raise otherwise
+```
+
+Now route a structured inbound request, which could equally be an LLM tool-call payload, on its
+dict shape (ch03 of the patterns book treats a tool call as a typed, structured object, and
+`match` is how you dispatch on it after validation):
+
+```python
+def handle(pool, msg: dict):
+    match msg:
+        # LLM tool-call shape: {"tool": "...", "args": {...}}
+        case {"tool": "create_account", "args": {"owner": str(owner)}}:
+            with unit_of_work(pool) as conn:
+                conn.execute("INSERT INTO acct(owner, bal) VALUES (?, 0)", (owner,))
+            return {"status": "created", "owner": owner}
+
+        case {"tool": "transfer", "args": {"src": int(s), "dst": int(d), "amount": int(a)}} if a > 0:
+            with unit_of_work(pool) as conn:      # transaction wraps the whole op
+                transfer(pool, s, d, a)
+            return {"status": "ok"}
+
+        case {"tool": "transfer", "args": {"amount": int(a)}} if a <= 0:
+            return {"status": "rejected", "reason": "amount must be positive"}
+
+        # plain REST-style command
+        case {"action": "get_balance", "id": int(acct_id)}:
+            with unit_of_work(pool) as conn:
+                row = conn.execute("SELECT bal FROM acct WHERE id = ?", (acct_id,)).one()
+            return {"balance": row.bal}
+
+        case {"tool": name}:
+            raise ValueError(f"unknown tool: {name!r}")
+        case _:
+            raise ValueError(f"unroutable message: {msg!r}")
+```
+
+One `match` performs dispatch, destructuring, type-guarding, and capture together. The equivalent
+Java is a chain of `instanceof`, `get("...")`, and null checks, or a Jackson deserialize followed
+by a switch. The `int(s)` sub-pattern both requires the value to be an `int` and binds it,
+combining shape and type validation in one clause. Treat this as the syntactic gate; semantic
+validation still belongs in your anti-corruption layer (patterns ch03).
+
+---
+
+## Tiered notes
+
+**Senior developer.** Reach for `@contextmanager` first: a generator with one `yield` is simpler
+than a two-method class for the common case. Always wrap the `yield` in `try/finally` (or
+`try/except/else`) or the teardown leaks on an exception. For `match`, remember that a bare name
+in a pattern is a capture, not a comparison: `case OK:` binds everything to `OK`. To compare
+against a constant, use a dotted name (`case Status.OK:`) or a literal. This catches most Java
+developers once.
+
+**Operations and platform.** Context managers are where you place deterministic resource
+lifecycle: connection pools, file handles, locks, and OpenTelemetry spans
+(`with tracer.start_as_current_span(...)`). `ExitStack` is the tool when the number of resources
+is dynamic, such as a fan-out to N backends. For observability, a `@contextmanager` timer or span
+wrapper around a code block costs almost nothing and gives you per-block latency without
+scattering start and stop calls.
+
+**Architecture.** The transaction context manager makes the transaction boundary explicit and
+composable. Unlike Spring's proxy-based `@Transactional`, there is no self-invocation gotcha and
+no hidden AOP. The trade-off is that there is no declarative cross-cutting; you write the `with`
+where you mean it. `match` is well suited to a request-routing or command-dispatch boundary (CQRS
+handlers, tool-call routers), but it is not a replacement for polymorphism. If behavior varies
+per type and lives with the type, use classes; if dispatch logic is centralized and the data is
+plain records (JSON, DTOs), use `match`.
+
+**Applied to ML and LLM systems.** These two features pair well around an LLM call. A
+`@contextmanager` wraps the request so that latency, token usage, and cost land in your trace
+even on an exception (enter starts the timer; exit's `finally` records everything). And `match`
+is a clean way to walk an Anthropic-style `response.content`, a list of typed blocks, dispatching
+`text` versus `tool_use` without a chain of `isinstance` and `.get()` checks. The `int()` and
+`str()` sub-patterns also serve as the type gate on tool inputs (ch03 of the patterns book:
+validate at the boundary).
+
+```python
+import contextlib, time
+
+@contextlib.contextmanager
+def llm_span(model: str, usage_sink: list):
+    span = {"model": model, "tokens": 0, "cost_usd": 0.0, "ok": False}
+    start = time.perf_counter()
+    try:
+        yield span                                   # body fills in span["tokens"]
+        span["ok"] = True
+    finally:                                         # records on success AND error
