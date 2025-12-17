@@ -210,3 +210,73 @@ def tokenize(texts: Iterator[str]) -> Iterator[list[str]]:
 def batched(items: Iterator, size: int) -> Iterator[list]:
     it = iter(items)
     while batch := list(itertools.islice(it, size)):        # pull `size` at a time, lazily
+        yield batch                                         # stop when islice yields nothing
+
+# Compose the pipeline — still NOTHING has executed; it's a recipe, not a run.
+pipeline = batched(tokenize(clean(read_jsonl("corpus.jsonl"))), size=512)
+
+for batch in pipeline:                       # the for loop is what *drives* the whole chain
+    embeddings = model.encode(batch)         # only 512 docs live in RAM at once
+    store(embeddings)
+```
+
+The whole pipeline holds one document per stage plus one batch in memory, a few megabytes,
+whether the file is 40 megabytes or 40 gigabytes. In Java you would reach for `Files.lines()` (a
+lazy `Stream<String>`) and chain `.map().filter()`, then hand-roll the batching with a custom
+`Collector` or a `Spliterator`, because `Stream` has no built-in `batched`. Here `batched` is six
+lines, reusable, and reads top to bottom.
+
+Python 3.12+ ships `itertools.batched(iterable, n)`; use it instead of the hand-rolled version
+above in real code. The hand-rolled one is shown to make the `islice` mechanic explicit.
+
+**Senior developer.** Type the stages with `Iterator[X]` (or `Iterable[X]` for inputs you only
+loop once). It documents the pipeline as a data-flow contract and lets `mypy` catch a stage wired
+to the wrong upstream, the equivalent of a typed `Stream<T>` signature.
+
+---
+
+## Tiered notes
+
+**Senior developer.** Prefer a genexp over a listcomp as soon as the result is only iterated,
+not indexed or reused: `sum(x*x for x in data)` allocates nothing, while
+`sum([x*x for x in data])` builds a throwaway list. Generators are also the idiomatic way to
+implement `__iter__`, since a three-line generator method replaces an entire hand-written
+iterator class. Reach for `itertools` before writing a loop; `chain`, `islice`, `groupby`,
+`takewhile`, and `dropwhile` cover most stream shaping and are implemented in C.
+
+**Operations and platform.** Laziness is a lever on memory and latency. A streaming pipeline
+gives you constant RSS and a time-to-first-item near O(1) rather than loading everything before
+starting: the pod's memory limit no longer scales with input size, and a stuck downstream stage
+applies natural backpressure because it stops pulling. But laziness defers errors. A malformed
+line on row 9,000,000 only fails when the consumer reaches it, often far from the source, so wrap
+stages to log failures with context rather than surfacing a bare `JSONDecodeError` deep in a
+`for` loop. Remember too that a generator holds resources, such as an open file, until it is
+exhausted or closed, so do not leak file handles by abandoning a half-consumed pipeline.
+
+**Architecture.** Generators are Python's answer to unbounded data and pipeline decomposition.
+Each stage is independently testable (feed it a list, assert the output list), swappable, and
+reusable, so the same `clean` and `tokenize` stages serve training, inference, and evaluation.
+This is the Pipes-and-Filters pattern with the filters as pure generators. The trade-off against
+an eager batch is that you lose random access and multi-pass (a stream is one-shot), and
+debugging a deep lazy chain is harder because there is no intermediate snapshot to inspect. When
+you need both, materialize a checkpoint stage to disk (Parquet) and resume lazily from there.
+
+**Applied to ML and LLM systems.** An LLM completion is a generator. Tokens arrive incrementally
+over the wire, so you `yield` each one the instant it lands, which is what powers the live typing
+effect in a chat UI without buffering the full reply. The same laziness scales the other way: to
+embed a large corpus, build a generator pipeline and slice it with `itertools.batched(stream, 32)`
+so that only one batch sits in RAM, never the whole dataset.
+
+```python
+import itertools
+from collections.abc import Iterator
+
+def fake_llm_stream(prompt: str) -> Iterator[str]:      # stand-in for an LLM API stream
+    for tok in f"answer to {prompt} arrives token by token".split():
+        yield tok                                       # each token the instant it decodes
+
+def as_chunks(tokens: Iterator[str]) -> Iterator[str]:
+    for tok in tokens:
+        yield tok + " "                                 # forward live — never hold the full reply
+
+for chunk in as_chunks(fake_llm_stream("hi")):
