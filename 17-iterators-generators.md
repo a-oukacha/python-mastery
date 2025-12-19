@@ -280,3 +280,74 @@ def as_chunks(tokens: Iterator[str]) -> Iterator[str]:
         yield tok + " "                                 # forward live — never hold the full reply
 
 for chunk in as_chunks(fake_llm_stream("hi")):
+    print(chunk, end="", flush=True)                    # renders progressively, like a chat box
+print()
+
+corpus = (f"doc-{i}" for i in range(1000))              # lazy: could be 40 GB on disk
+for batch in itertools.batched(corpus, 32):             # 3.12+: 32 docs per embed call
+    pass  # embeddings = model.encode(batch)            # only one batch lives in memory
+print(f"last batch size: {len(batch)}")                 # 1000 % 32 -> 8
+```
+
+---
+
+## Senior reflexes
+
+- If the input might be large or infinite, use a generator, not a list. Default to lazy and
+  materialize with `list()` only when you have decided you need it all.
+- If you are looping only to accumulate or transform, feed a genexp into `sum`, `any`, `max`, or
+  `set`, or use an `itertools` one-liner. The explicit loop is usually unnecessary.
+- If you need the first N items, a window, or a slice of a stream, use `itertools.islice`, never
+  `list(stream)[:n]`, which drains the whole thing first.
+- To flatten nested iterables, use `yield from` or `chain.from_iterable`, not nested loops.
+- For a custom `__iter__`, write a generator method (`for ...: yield`), never a hand-rolled
+  iterator class with index fields.
+- To group adjacent records, use `itertools.groupby` after sorting by the key. If it returns
+  incorrect groups, you forgot the sort.
+
+---
+
+## Anti-patterns and gotchas
+
+- **Re-iterating an exhausted generator.** A generator yields once. Assigning `gen = (...)` and
+  then looping over `gen` twice leaves the second loop empty, silently. If you need multiple
+  passes, store a list, rebuild the generator by calling the factory again, or use
+  `itertools.tee`.
+- **Calling `list(huge_lazy_thing)` defensively.** Wrapping a streaming source in `list()`
+  defeats the purpose and exhausts the pod's memory. Keep it lazy until the last possible moment.
+- **Calling `len()` or indexing a generator.** `len(gen)` and `gen[0]` raise `TypeError`, because
+  a generator has no length and no random access. Use `next()`, `islice`, or convert
+  deliberately.
+- **Using `groupby` without sorting.** It groups consecutive equal keys only. Unsorted input
+  yields fragmented groups and no error, a common data bug.
+- **Mutating the source mid-iteration.** Changing a `list` or `dict` while iterating it raises
+  `RuntimeError: dictionary changed size during iteration` or skips elements. Iterate a copy.
+- **Misunderstanding `return value` inside a generator.** `return x` in a generator does not yield
+  `x`; it sets `StopIteration.value`, retrievable only via `yield from`. New developers expect
+  `return` to emit a final item, and it does not.
+- **Swallowing `StopIteration` inside a generator.** Per PEP 479, a `StopIteration` that bubbles
+  out of a generator body becomes a `RuntimeError`. Do not let a `next()` inside a generator leak
+  its stop; guard it with a default, as in `next(it, sentinel)`.
+
+---
+
+## Practice
+
+1. **Streaming log analytics (microservice).** Given a multi-gigabyte access log, write a
+   generator pipeline that parses lines, filters for status at or above 500, and groups by
+   endpoint, emitting `(endpoint, error_count)` in constant memory. Verify with `tracemalloc`
+   that peak memory is independent of file size. (Hint: sort or cluster by endpoint first for
+   `groupby`.)
+
+2. **Infinite token stream (NLP).** Build `cycle_corpus(paths)` that endlessly re-reads a list of
+   corpus files (use `itertools.cycle` over the file list and `chain` per file), then layer
+   `shuffle_buffer` (a generator holding a sliding buffer of N items, yielding random ones) and
+   `batched`. This is the shape of a real training data loader. Prove that it never terminates and
+   never grows past the buffer.
+
+3. **`yield from` tree walk.** Represent a JSON config as nested dicts and lists, then write a
+   single generator `walk(node, path=())` that yields `(dotted.path, leaf_value)` for every scalar
+   leaf, delegating into sub-nodes with `yield from`. Compare your line count to an equivalent
+   Java recursive `Spliterator`.
+
+Next: [18. Context Managers, with and match](18-context-managers-match.md)
