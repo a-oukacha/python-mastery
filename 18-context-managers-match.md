@@ -342,3 +342,89 @@ def llm_span(model: str, usage_sink: list):
         yield span                                   # body fills in span["tokens"]
         span["ok"] = True
     finally:                                         # records on success AND error
+        span["latency_ms"] = (time.perf_counter() - start) * 1000
+        span["cost_usd"] = span["tokens"] / 1_000_000 * 25.0   # $25/Mtok output (Opus 4.8)
+        usage_sink.append(span)
+
+trace: list[dict] = []
+with llm_span("claude-opus-4-8", trace) as span:
+    # stand-in for response.content from client.messages.create(...)
+    blocks = [
+        {"type": "text", "text": "Booking that flight now."},
+        {"type": "tool_use", "name": "book_flight", "input": {"dest": "Tokyo", "pax": 2}},
+    ]
+    span["tokens"] = 727                              # response.usage.output_tokens
+    for block in blocks:
+        match block:
+            case {"type": "text", "text": str(t)}:
+                print(f"text → {t}")
+            case {"type": "tool_use", "name": str(name), "input": dict(args)}:
+                print(f"call → {name}({args})")      # dispatch to your tool runner
+            case {"type": kind}:
+                raise ValueError(f"unhandled block: {kind!r}")
+
+print(trace[0])   # {'model': 'claude-opus-4-8', 'tokens': 727, ..., 'ok': True}
+```
+
+---
+
+## Senior reflexes
+
+- For cleanup that always runs, use a `with` block rather than a hand-written `try/finally`. If
+  it is paired setup and teardown, it is a context manager.
+- If you are writing a class with only `__enter__` and `__exit__`, use `@contextmanager` instead,
+  unless the manager needs to hold real state or be reused as an object.
+- Replace `try/except: pass` with `with contextlib.suppress(Err):`, which expresses the same
+  intent in one clearly scoped line.
+- For a variable number of resources to clean up, use `ExitStack` (Python's `defer`).
+- For a chain of `isinstance` or dict-key checks that dispatch on shape, use `match` with class
+  and mapping patterns and guards.
+- For a loop with a `found` flag that you check afterwards, use `for…else`.
+- For routing an LLM tool-call or a JSON command, use `match` on the dict shape, with `int()` and
+  `str()` sub-patterns as the type gate.
+
+---
+
+## Anti-patterns and gotchas
+
+- **A `@contextmanager` generator with no `try/finally`.** An exception in the with-body skips the
+  teardown entirely, leaking connections and leaving state unrestored. The `try` is required.
+- **Returning truthy from `__exit__` by accident.** A truthy value suppresses the exception
+  silently, which hides bugs. Return `False` or `None` unless you intend to swallow it.
+- **Writing `case Status:` expecting a constant comparison.** A bare capitalized name is still a
+  capture pattern; it matches anything and binds it. Use `Status.OK`, a literal, or
+  `case x if x == STATUS`.
+- **A `match` without a `case _:` fallback when the input is untrusted.** A `match` that falls
+  through with no matching case simply does nothing; it is silent rather than an error. Add an
+  explicit wildcard that raises.
+- **Using `match` to dispatch on a single type's behavior.** That is polymorphism in disguise;
+  put the method on the class. `match` is for centralized dispatch over plain records.
+- **Putting too much in a `try` body and skipping `try…else`.** Only the lines that can raise the
+  expected exception belong in `try`; the success-path code goes in `else` so it is not
+  accidentally caught.
+- **Forgetting that mapping patterns match a subset.** `case {"type": "x"}` succeeds even if the
+  dict has 20 other keys. Do not assume an exhaustive shape; add the keys you actually require.
+
+---
+
+## Practice
+
+1. **Retrying transaction manager.** Extend `unit_of_work` into a `@contextmanager` that retries
+   the whole block up to N times on a transient `OperationalError` (deadlock or serialization
+   failure), with exponential backoff, rolling back between attempts and committing on the first
+   success. Write a test using a fake pool that fails twice and then succeeds. (Cross-reference
+   ch26 for real SQLAlchemy sessions.)
+
+2. **Tool-call router.** Given LLM tool-call payloads of the form `{"tool": str, "args": dict}`,
+   write a `route(payload)` using `match` that handles at least four tools, validates argument
+   types via `int()`, `str()`, and sequence sub-patterns and guards, rejects unknown tools with a
+   clear error, and returns a normalized result dict. Add a malformed-payload test (missing `args`,
+   wrong types) and confirm each lands on the right `case`. (Cross-reference patterns ch03;
+   structured generation produces exactly these payloads.)
+
+3. **`ExitStack` fan-out.** Write a function that opens connections to a runtime-determined list of
+   backend services, runs a health check against each, and guarantees all connections close in LIFO
+   order even if one check raises. Then rewrite a `try/except: pass` cleanup somewhere in your code
+   using `contextlib.suppress`, and convert one loop-with-a-flag into `for…else`.
+
+Next: [19. Concurrency Models and the GIL](19-concurrency-gil.md)
